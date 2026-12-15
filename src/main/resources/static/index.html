@@ -129,11 +129,13 @@
     .b-PENDING { color: #fcd34d; background: rgba(251, 191, 36, .10); border-color: rgba(251, 191, 36, .3); }
     .b-PAID, .b-DELIVERED { color: #6ee7b7; background: rgba(16, 185, 129, .12); border-color: rgba(16, 185, 129, .35); }
     .b-REFUNDED { color: #c4b5fd; background: rgba(192, 132, 252, .12); border-color: rgba(192, 132, 252, .35); }
+    .b-PARTIALLY_REFUNDED { color: #93c5fd; background: rgba(96, 165, 250, .14); border-color: rgba(96, 165, 250, .4); }
     .b-EXPIRED, .b-FAILED { color: #fca5a5; background: rgba(248, 113, 113, .10); border-color: rgba(248, 113, 113, .35); }
     .b-DEAD_LETTER { color: #fecaca; background: rgba(239, 68, 68, .18); border-color: rgba(239, 68, 68, .5); }
 
     .pix-box { margin-top: 16px; border: 1px dashed rgba(50, 188, 173, .5); border-radius: 12px; padding: 14px; background: rgba(50, 188, 173, .06); }
     .pix-box .payload { margin: 10px 0; font-size: 12px; line-height: 1.5; word-break: break-all; color: #c9f5ef; max-height: 96px; overflow: auto; }
+    .qr { width: 132px; height: 132px; background: #fff; border-radius: 12px; padding: 6px; flex: 0 0 auto; }
     .balance { font-size: 34px; font-weight: 800; letter-spacing: -.5px; color: #6ee7b7; margin: 4px 0 12px; }
 
     .event-log { max-height: 270px; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
@@ -226,7 +228,10 @@
             <strong>Pix copia e cola</strong>
             <span id="newChargeStatus" class="badge b-PENDING">PENDING</span>
           </div>
-          <div id="newChargePayload" class="payload mono"></div>
+          <div class="row" style="align-items:flex-start;margin:10px 0">
+            <img id="newChargeQr" class="qr hidden" alt="QR Code Pix">
+            <div id="newChargePayload" class="payload mono grow" style="margin:0"></div>
+          </div>
           <div class="row">
             <span class="muted mono" id="newChargeTxid"></span>
             <span class="grow"></span>
@@ -265,7 +270,11 @@
       </div>
 
       <div class="card">
-        <h2>Entregas de webhook</h2>
+        <div class="row" style="justify-content:space-between;margin-bottom:14px">
+          <h2 style="margin:0">Entregas de webhook</h2>
+          <span id="deliveryStats" class="muted"></span>
+          <button id="btnReplayDead" class="btn secondary sm hidden" type="button">Replay DEAD_LETTER</button>
+        </div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Evento</th><th>Status</th><th>Tentativas</th><th>Último HTTP</th><th></th></tr></thead>
@@ -341,7 +350,7 @@
   const $ = (sel) => document.querySelector(sel);
   const state = {
     token: localStorage.getItem('pixgw_token') || null,
-    charges: [], subscriptions: [], newCharge: null, lastChargeRequest: null, lastSecret: null,
+    charges: [], subscriptions: [], newCharge: null, lastChargeRequest: null, lastSecret: null, qrUrl: null,
     eventsource: null, refreshTimer: null
   };
   const STATUS_LABEL = { PENDING: 'PENDING', PAID: 'PAID', REFUNDED: 'REFUNDED', EXPIRED: 'EXPIRED', DELIVERED: 'DELIVERED', FAILED: 'FAILED', DEAD_LETTER: 'DEAD_LETTER' };
@@ -415,6 +424,7 @@
     localStorage.removeItem('pixgw_token');
     if (state.eventsource) { state.eventsource.close(); state.eventsource = null; }
     if (state.refreshTimer) { clearInterval(state.refreshTimer); state.refreshTimer = null; }
+    if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
     $('#appView').classList.add('hidden');
     $('#loginView').classList.remove('hidden');
     $('#btnLogout').classList.add('hidden');
@@ -510,22 +520,32 @@
         actions.push(`<button class="btn sm" type="button" data-action="pay" data-id="${escapeHtml(charge.txid)}">Pagar (PSP)</button>`);
         actions.push(`<button class="btn secondary sm" type="button" data-action="copy" data-id="${escapeHtml(charge.txid)}">Copiar Pix</button>`);
       }
-      if (charge.status === 'PAID') {
+      if (charge.status === 'PAID' || charge.status === 'PARTIALLY_REFUNDED') {
         actions.push(`<button class="btn danger sm" type="button" data-action="refund" data-id="${escapeHtml(charge.txid)}">Reembolsar</button>`);
       }
+      const refundInfo = (charge.refundedAmountCents || 0) > 0
+        ? `<div class="muted">reembolsado ${money(charge.refundedAmountCents)}</div>` : '';
       return `<tr>
         <td><span class="mono" title="${escapeHtml(charge.txid)}">${escapeHtml(shortId(charge.txid))}</span><div class="muted">${escapeHtml(charge.description || '—')}</div></td>
-        <td><strong>${money(charge.amountCents)}</strong></td>
+        <td><strong>${money(charge.amountCents)}</strong>${refundInfo}</td>
         <td>${badge(charge.status)}</td>
         <td class="actions">${actions.join('') || '<span class="muted">—</span>'}</td>
       </tr>`;
     }).join('');
   }
   async function loadDeliveries() {
-    const { data } = await api('/api/v1/webhooks/deliveries?size=10');
+    const [{ data }, statsResult] = await Promise.all([
+      api('/api/v1/webhooks/deliveries?size=10'),
+      api('/api/v1/webhooks/deliveries/stats').catch(() => null)
+    ]);
     const deliveries = data.content || [];
-    const delivered = deliveries.filter((d) => d.status === 'DELIVERED').length;
-    $('#statDelivered').textContent = String(delivered);
+    const stats = statsResult ? statsResult.data : null;
+    $('#statDelivered').textContent = stats ? String(stats.delivered) : String(deliveries.filter((d) => d.status === 'DELIVERED').length);
+    if (stats) {
+      const pct = (stats.successRate * 100).toFixed(1);
+      $('#deliveryStats').textContent = `total ${stats.total} · entregues ${stats.delivered} (${pct}%) · falhas ${stats.failed} · pendentes ${stats.pending} · DLQ ${stats.deadLetter}`;
+      $('#btnReplayDead').classList.toggle('hidden', stats.deadLetter === 0);
+    }
     const body = $('#deliveriesBody');
     if (!deliveries.length) {
       body.innerHTML = '<tr><td colspan="5" class="empty">Nenhum webhook disparado ainda. Pague uma cobrança para ver o fluxo.</td></tr>';
@@ -575,6 +595,7 @@
       state.lastChargeRequest = { key: idempotencyKey, body: requestBody };
       $('#newChargeBox').classList.remove('hidden');
       $('#newChargePayload').textContent = data.pixCopiaECola;
+      loadQrCode(data.txid);
       $('#newChargeTxid').textContent = 'txid ' + data.txid;
       $('#newChargeStatus').outerHTML = `<span id="newChargeStatus" class="badge b-${escapeHtml(data.status)}">${escapeHtml(data.status)}</span>`;
       toast('Cobrança criada: ' + money(data.amountCents));
@@ -601,13 +622,47 @@
     } catch (error) { toast(error.message, 'error'); }
   }
   async function refundCharge(txid) {
+    const charge = state.charges.find((c) => c.txid === txid);
+    let body = null;
+    if (charge) {
+      const remaining = charge.amountCents - (charge.refundedAmountCents || 0);
+      const answer = window.prompt(`Valor do reembolso em R$ (em branco = reembolsar todo o restante: ${money(remaining)})`, (remaining / 100).toFixed(2));
+      if (answer === null) return;
+      const text = answer.trim().replace(',', '.');
+      if (text !== '') {
+        const amountCents = Math.round(parseFloat(text) * 100);
+        if (!amountCents || amountCents <= 0) { toast('Valor de reembolso inválido', 'error'); return; }
+        body = JSON.stringify({ amountCents });
+      }
+    }
     try {
-      await api('/api/v1/charges/' + encodeURIComponent(txid) + '/refund', {
-        method: 'POST', headers: { 'Idempotency-Key': newKey() }
-      });
-      toast('Reembolso efetuado e webhook charge.refunded enfileirado');
+      const options = { method: 'POST', headers: { 'Idempotency-Key': newKey() } };
+      if (body) options.body = body;
+      const { data } = await api('/api/v1/charges/' + encodeURIComponent(txid) + '/refund', options);
+      toast(`Reembolso efetuado — status ${data.status} (total reembolsado ${money(data.refundedAmountCents)})`);
       setTimeout(() => refreshAll(true), 700);
     } catch (error) { toast(error.message, 'error'); }
+  }
+  async function replayDeadLetters() {
+    try {
+      const { data } = await api('/api/v1/webhooks/deliveries/replay-dead-letters', { method: 'POST' });
+      toast(`${data.replayed} entrega(s) DEAD_LETTER reenfileirada(s) para replay`);
+      setTimeout(() => refreshAll(true), 700);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function loadQrCode(txid) {
+    const img = $('#newChargeQr');
+    if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
+    try {
+      const response = await fetch('/api/v1/charges/' + encodeURIComponent(txid) + '/qrcode?size=320', {
+        headers: { Authorization: 'Bearer ' + state.token }
+      });
+      if (!response.ok) { img.classList.add('hidden'); return; }
+      const blob = await response.blob();
+      state.qrUrl = URL.createObjectURL(blob);
+      img.src = state.qrUrl;
+      img.classList.remove('hidden');
+    } catch { img.classList.add('hidden'); }
   }
   async function replayDelivery(id) {
     try {
@@ -681,6 +736,7 @@
     $('#chargeForm').addEventListener('submit', createCharge);
     $('#payoutForm').addEventListener('submit', payout);
     $('#subForm').addEventListener('submit', createSubscription);
+    $('#btnReplayDead').addEventListener('click', replayDeadLetters);
     document.addEventListener('click', (event) => {
       const button = event.target.closest('button[data-action]');
       if (!button) return;

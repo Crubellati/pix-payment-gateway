@@ -13,7 +13,7 @@ import java.util.UUID;
 
 /**
  * Pix charge with an explicit state machine:
- * PENDING -> PAID -> REFUNDED
+ * PENDING -> PAID -> PARTIALLY_REFUNDED -> REFUNDED  (partial refunds are cumulative)
  * PENDING -> EXPIRED
  */
 @Entity
@@ -55,6 +55,9 @@ public class Charge {
     @Column(name = "refunded_at")
     private Instant refundedAt;
 
+    @Column(name = "refunded_amount_cents", nullable = false)
+    private long refundedAmountCents;
+
     @Column(name = "end_to_end_id", length = 64)
     private String endToEndId;
 
@@ -76,6 +79,7 @@ public class Charge {
         this.pixPayload = pixPayload;
         this.expiresAt = expiresAt;
         this.createdAt = createdAt;
+        this.refundedAmountCents = 0L;
     }
 
     public static Charge create(UUID merchantId, String txid, long amountCents, String description,
@@ -92,12 +96,33 @@ public class Charge {
         this.paidAt = paidAt;
     }
 
-    public void markRefunded(Instant refundedAt) {
-        if (status != ChargeStatus.PAID) {
+    /**
+     * Refunds part (or all) of the remaining amount. Cumulative: the charge becomes PARTIALLY_REFUNDED
+     * until the total refunded equals the charge amount, when it becomes REFUNDED.
+     */
+    public void refund(long refundAmountCents, Instant now) {
+        if (refundAmountCents <= 0) {
+            throw new IllegalArgumentException("Refund amount must be positive");
+        }
+        if (status != ChargeStatus.PAID && status != ChargeStatus.PARTIALLY_REFUNDED) {
             throw new IllegalStateException("Cannot refund charge with status " + status);
         }
-        this.status = ChargeStatus.REFUNDED;
-        this.refundedAt = refundedAt;
+        long remaining = remainingRefundableCents();
+        if (refundAmountCents > remaining) {
+            throw new RefundExceedsRemainingException(remaining, refundAmountCents);
+        }
+        this.refundedAmountCents += refundAmountCents;
+        this.refundedAt = now;
+        this.status = this.refundedAmountCents == amountCents ? ChargeStatus.REFUNDED : ChargeStatus.PARTIALLY_REFUNDED;
+    }
+
+    /** Refunds the whole remaining amount (full refund). */
+    public void markRefunded(Instant refundedAt) {
+        refund(remainingRefundableCents(), refundedAt);
+    }
+
+    public long remainingRefundableCents() {
+        return amountCents - refundedAmountCents;
     }
 
     public void markExpired() {
@@ -117,6 +142,7 @@ public class Charge {
     public Instant getCreatedAt() { return createdAt; }
     public Instant getPaidAt() { return paidAt; }
     public Instant getRefundedAt() { return refundedAt; }
+    public long getRefundedAmountCents() { return refundedAmountCents; }
     public String getEndToEndId() { return endToEndId; }
     public long getVersion() { return version; }
 }

@@ -32,6 +32,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -118,32 +119,46 @@ public class ChargeService {
     }
 
     /**
-     * Full refund. Debits the wallet using optimistic locking (@Version) with automatic retry:
+     * Full or partial refund. When {@code requestedAmountCents} is null the whole remaining amount is refunded.
+     * Debits the wallet using optimistic locking (@Version) with automatic retry:
      * concurrent refunds/payouts are serialized by the version column, so the balance can never go negative.
      */
-    public ChargeResponse refund(AuthPrincipal principal, String txid) {
+    public ChargeResponse refund(AuthPrincipal principal, String txid, Long requestedAmountCents) {
         return optimisticRetry.execute(() -> {
             Charge charge = findByTxid(txid);
             assertCanAccess(principal, charge);
             if (charge.getStatus() == ChargeStatus.REFUNDED) {
-                throw ApiException.conflict("CHARGE_ALREADY_REFUNDED", "Charge was already refunded");
+                throw ApiException.conflict("CHARGE_ALREADY_REFUNDED", "Charge was already fully refunded");
             }
-            if (charge.getStatus() != ChargeStatus.PAID) {
+            if (charge.getStatus() != ChargeStatus.PAID && charge.getStatus() != ChargeStatus.PARTIALLY_REFUNDED) {
                 throw ApiException.conflict("CHARGE_NOT_REFUNDABLE",
-                        "Only PAID charges can be refunded (current status: " + charge.getStatus() + ")");
+                        "Only PAID or PARTIALLY_REFUNDED charges can be refunded (current status: " + charge.getStatus() + ")");
             }
+            long remaining = charge.remainingRefundableCents();
+            if (requestedAmountCents != null && requestedAmountCents <= 0) {
+                throw ApiException.badRequest("INVALID_REFUND_AMOUNT", "Refund amount must be positive");
+            }
+            long refundAmount = requestedAmountCents == null ? remaining : requestedAmountCents;
+            if (refundAmount > remaining) {
+                throw ApiException.unprocessable("REFUND_EXCEEDS_REMAINING",
+                        "Refund amount exceeds the remaining refundable amount",
+                        Map.of("remainingRefundableCents", remaining, "requestedAmountCents", refundAmount));
+            }
+
             Instant now = clock.instant();
             Wallet wallet = walletRepository.findByMerchantId(charge.getMerchantId())
                     .orElseThrow(() -> new IllegalStateException("Wallet not found for merchant " + charge.getMerchantId()));
-            wallet.debit(charge.getAmountCents(), now);
+            wallet.debit(refundAmount, now);
             walletRepository.save(wallet);
             ledgerEntryRepository.save(LedgerEntry.of(wallet, charge.getMerchantId(), charge.getId(),
-                    LedgerEntryType.REFUND_DEBIT, charge.getAmountCents(), wallet.getBalanceCents(),
+                    LedgerEntryType.REFUND_DEBIT, refundAmount, wallet.getBalanceCents(),
                     "Refund of charge " + charge.getTxid(), now));
-            charge.markRefunded(now);
+            charge.refund(refundAmount, now);
             chargeRepository.save(charge);
-            outboxEventRepository.save(OutboxEvents.chargeRefunded(charge, objectMapper, now));
-            log.info("Charge {} refunded ({} cents) for merchant {}", charge.getTxid(), charge.getAmountCents(), charge.getMerchantId());
+            outboxEventRepository.save(OutboxEvents.chargeRefunded(charge, refundAmount, objectMapper, now));
+            log.info("Charge {} refunded {} cents (status {}, total refunded {}/{}) for merchant {}",
+                    charge.getTxid(), refundAmount, charge.getStatus(), charge.getRefundedAmountCents(),
+                    charge.getAmountCents(), charge.getMerchantId());
             return ChargeResponse.from(charge);
         });
     }

@@ -18,6 +18,7 @@ public record ChargeResponse(
         Instant createdAt,
         Instant paidAt,
         Instant refundedAt,
+        long refundedAmountCents,
         String endToEndId
 ) {
     public static ChargeResponse from(Charge charge) {
@@ -33,6 +34,7 @@ public record ChargeResponse(
                 charge.getCreatedAt(),
                 charge.getPaidAt(),
                 charge.getRefundedAt(),
+                charge.getRefundedAmountCents(),
                 charge.getEndToEndId());
     }
 }

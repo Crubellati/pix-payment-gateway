@@ -3,10 +3,13 @@ package com.crubellati.pixgateway.web;
 import com.crubellati.pixgateway.common.PageResponse;
 import com.crubellati.pixgateway.domain.DeliveryStatus;
 import com.crubellati.pixgateway.security.AuthPrincipal;
+import com.crubellati.pixgateway.service.WebhookOpsService;
 import com.crubellati.pixgateway.service.WebhookService;
 import com.crubellati.pixgateway.web.dto.CreateSubscriptionRequest;
 import com.crubellati.pixgateway.web.dto.DeliveryResponse;
+import com.crubellati.pixgateway.web.dto.ReplayDeadLettersResponse;
 import com.crubellati.pixgateway.web.dto.SubscriptionResponse;
+import com.crubellati.pixgateway.web.dto.WebhookStatsResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -33,9 +36,11 @@ import java.util.UUID;
 public class WebhookController {
 
     private final WebhookService webhookService;
+    private final WebhookOpsService webhookOpsService;
 
-    public WebhookController(WebhookService webhookService) {
+    public WebhookController(WebhookService webhookService, WebhookOpsService webhookOpsService) {
         this.webhookService = webhookService;
+        this.webhookOpsService = webhookOpsService;
     }
 
     @PostMapping("/subscriptions")
@@ -79,5 +84,18 @@ public class WebhookController {
     @Operation(summary = "Reexecuta uma entrega (inclusive DEAD_LETTER)")
     public ResponseEntity<DeliveryResponse> replay(@AuthenticationPrincipal AuthPrincipal principal, @PathVariable UUID id) {
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(webhookService.replayDelivery(principal, id));
+    }
+
+    @GetMapping("/deliveries/stats")
+    @Operation(summary = "Estatísticas agregadas de entregas de webhook (por status e taxa de sucesso)")
+    public WebhookStatsResponse deliveryStats(@AuthenticationPrincipal AuthPrincipal principal) {
+        return webhookOpsService.stats(principal);
+    }
+
+    @PostMapping("/deliveries/replay-dead-letters")
+    @Operation(summary = "Reenfileira em lote todas as entregas em DEAD_LETTER do merchant (admin: de todos)")
+    public ResponseEntity<ReplayDeadLettersResponse> replayDeadLetters(@AuthenticationPrincipal AuthPrincipal principal) {
+        int replayed = webhookOpsService.replayDeadLetters(principal);
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(new ReplayDeadLettersResponse(replayed));
     }
 }

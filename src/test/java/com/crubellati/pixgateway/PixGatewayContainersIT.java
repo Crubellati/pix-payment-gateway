@@ -135,23 +135,49 @@ class PixGatewayContainersIT {
                     delivered.headers().get("x-pix-timestamp") + "." + delivered.body(),
                     delivered.headers().get("x-pix-signature"))).isTrue();
 
-            // Refund + charge.refunded webhook
-            ResponseEntity<String> refund = client.postJson("/api/v1/charges/" + txid + "/refund", auth.token(),
-                    "it-refund-" + UUID.randomUUID(), "");
-            assertThat(refund.getStatusCode()).isEqualTo(HttpStatus.OK);
-            assertThat(client.json(refund).get("status").asText()).isEqualTo("REFUNDED");
+            // Partial refund + charge.refunded webhook (also exercises the V2 Flyway migration on PostgreSQL)
+            ResponseEntity<String> partialRefund = client.postJson("/api/v1/charges/" + txid + "/refund", auth.token(),
+                    "it-refund-partial-" + UUID.randomUUID(), "{\"amountCents\":4900}");
+            assertThat(partialRefund.getStatusCode()).isEqualTo(HttpStatus.OK);
+            JsonNode partialJson = client.json(partialRefund);
+            assertThat(partialJson.get("status").asText()).isEqualTo("PARTIALLY_REFUNDED");
+            assertThat(partialJson.get("refundedAmountCents").asLong()).isEqualTo(4900L);
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                JsonNode wallet = client.json(client.get("/api/v1/wallet", auth.token()));
+                assertThat(wallet.get("balanceCents").asLong()).isEqualTo(5000L);
+            });
+
+            // Refund the remaining amount -> fully REFUNDED
+            ResponseEntity<String> remainingRefund = client.postJson("/api/v1/charges/" + txid + "/refund", auth.token(),
+                    "it-refund-rest-" + UUID.randomUUID(), "{\"amountCents\":5000}");
+            assertThat(remainingRefund.getStatusCode()).isEqualTo(HttpStatus.OK);
+            JsonNode remainingJson = client.json(remainingRefund);
+            assertThat(remainingJson.get("status").asText()).isEqualTo("REFUNDED");
+            assertThat(remainingJson.get("refundedAmountCents").asLong()).isEqualTo(9900L);
             Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
                 JsonNode wallet = client.json(client.get("/api/v1/wallet", auth.token()));
                 assertThat(wallet.get("balanceCents").asLong()).isZero();
             });
             Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
-                    assertThat(receiver.received()).hasSize(2));
+                    assertThat(receiver.received()).hasSize(3));
             assertThat(receiver.received().get(1).headers().get("x-pix-event")).isEqualTo("charge.refunded");
+            assertThat(receiver.received().get(2).headers().get("x-pix-event")).isEqualTo("charge.refunded");
 
             JsonNode reconciliation = client.json(client.get("/api/v1/wallet/reconciliation", auth.token()));
             assertThat(reconciliation.get("consistent").asBoolean()).isTrue();
             assertThat(reconciliation.get("walletBalanceCents").asLong()).isZero();
             assertThat(reconciliation.get("ledgerBalanceCents").asLong()).isZero();
+
+            JsonNode stats = client.json(client.get("/api/v1/webhooks/deliveries/stats", auth.token()));
+            assertThat(stats.get("total").asLong()).isEqualTo(3L);
+            assertThat(stats.get("delivered").asLong()).isEqualTo(3L);
+            assertThat(stats.get("successRate").asDouble()).isEqualTo(1.0);
+
+            ResponseEntity<byte[]> qrCode = client.getBinary("/api/v1/charges/" + txid + "/qrcode?size=200", auth.token());
+            assertThat(qrCode.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(qrCode.getBody()).isNotNull();
+            assertThat(qrCode.getBody().length).isGreaterThan(500);
+            assertThat(qrCode.getBody()).startsWith((byte) 0x89, (byte) 0x50, (byte) 0x4E, (byte) 0x47);
         }
     }
 }

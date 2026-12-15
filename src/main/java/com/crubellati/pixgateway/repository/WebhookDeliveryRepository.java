@@ -23,4 +23,14 @@ public interface WebhookDeliveryRepository extends JpaRepository<WebhookDelivery
 
     List<WebhookDelivery> findTop100ByStatusInAndNextAttemptAtLessThanEqualOrderByNextAttemptAtAsc(
             Collection<DeliveryStatus> statuses, Instant nextAttemptAt);
+
+    long countByMerchantId(UUID merchantId);
+
+    long countByMerchantIdAndStatus(UUID merchantId, DeliveryStatus status);
+
+    long countByStatus(DeliveryStatus status);
+
+    List<WebhookDelivery> findByMerchantIdAndStatus(UUID merchantId, DeliveryStatus status);
+
+    List<WebhookDelivery> findByStatus(DeliveryStatus status);
 }

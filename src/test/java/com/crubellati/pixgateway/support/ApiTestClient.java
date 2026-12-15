@@ -65,6 +65,23 @@ public class ApiTestClient {
         return send(builder.build());
     }
 
+    public ResponseEntity<byte[]> getBinary(String path, String token) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .timeout(Duration.ofSeconds(30))
+                .GET();
+        if (token != null) {
+            builder.header("Authorization", "Bearer " + token);
+        }
+        try {
+            HttpResponse<byte[]> response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpHeaders headers = new HttpHeaders();
+            response.headers().map().forEach((name, values) -> headers.addAll(name, values));
+            return ResponseEntity.status(response.statusCode()).headers(headers).body(response.body());
+        } catch (Exception e) {
+            throw new IllegalStateException("HTTP call failed: GET " + path, e);
+        }
+    }
+
     public ResponseEntity<String> postRawPspWebhook(String path, String rawBody, String signature, String timestamp) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .timeout(Duration.ofSeconds(30))

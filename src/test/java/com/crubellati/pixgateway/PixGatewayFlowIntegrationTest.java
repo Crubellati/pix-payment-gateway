@@ -35,6 +35,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Duration;
@@ -682,6 +683,169 @@ class PixGatewayFlowIntegrationTest {
         } finally {
             response.body().close();
             reader.interrupt();
+        }
+    }
+
+    @Test
+    void partialRefundsAreCumulativeIdempotentAndEmitSignedWebhooks() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("partial-refund");
+        try (LocalWebhookReceiver receiver = new LocalWebhookReceiver(200)) {
+            String secret = subscribe(auth, receiver.url());
+            String txid = createCharge(auth, 10000L, "Partial refund charge");
+            assertThat(sendPspPaymentConfirmed(UUID.randomUUID().toString(), txid, 10000L).getStatusCode())
+                    .isEqualTo(HttpStatus.ACCEPTED);
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                    assertThat(walletBalance(auth)).isEqualTo(10000L));
+
+            String firstKey = "refund-partial-1-" + UUID.randomUUID();
+            ResponseEntity<String> firstRefund = client.postJson("/api/v1/charges/" + txid + "/refund",
+                    auth.token(), firstKey, "{\"amountCents\":3000}");
+            assertThat(firstRefund.getStatusCode()).isEqualTo(HttpStatus.OK);
+            JsonNode firstJson = client.json(firstRefund);
+            assertThat(firstJson.get("status").asText()).isEqualTo("PARTIALLY_REFUNDED");
+            assertThat(firstJson.get("refundedAmountCents").asLong()).isEqualTo(3000L);
+            assertThat(walletBalance(auth)).isEqualTo(7000L);
+
+            // Replay of the same partial refund key + same amount -> no second debit
+            ResponseEntity<String> replay = client.postJson("/api/v1/charges/" + txid + "/refund",
+                    auth.token(), firstKey, "{\"amountCents\":3000}");
+            assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(replay.getHeaders().getFirst("Idempotent-Replayed")).isEqualTo("true");
+            assertThat(client.json(replay).get("refundedAmountCents").asLong()).isEqualTo(3000L);
+            assertThat(walletBalance(auth)).isEqualTo(7000L);
+
+            // Same key with a different amount -> 422
+            ResponseEntity<String> reusedKey = client.postJson("/api/v1/charges/" + txid + "/refund",
+                    auth.token(), firstKey, "{\"amountCents\":4000}");
+            assertThat(reusedKey.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+            assertThat(client.json(reusedKey).get("code").asText()).isEqualTo("IDEMPOTENCY_KEY_REUSED");
+
+            // Amount above the remaining refundable -> 422 with details
+            ResponseEntity<String> excessive = client.postJson("/api/v1/charges/" + txid + "/refund",
+                    auth.token(), "refund-over-" + UUID.randomUUID(), "{\"amountCents\":8000}");
+            assertThat(excessive.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+            JsonNode excessiveJson = client.json(excessive);
+            assertThat(excessiveJson.get("code").asText()).isEqualTo("REFUND_EXCEEDS_REMAINING");
+            assertThat(excessiveJson.get("details").get("remainingRefundableCents").asLong()).isEqualTo(7000L);
+            assertThat(excessiveJson.get("details").get("requestedAmountCents").asLong()).isEqualTo(8000L);
+
+            // Zero amount -> bean validation 400
+            ResponseEntity<String> zero = client.postJson("/api/v1/charges/" + txid + "/refund",
+                    auth.token(), "refund-zero-" + UUID.randomUUID(), "{\"amountCents\":0}");
+            assertThat(zero.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(client.json(zero).get("code").asText()).isEqualTo("VALIDATION_ERROR");
+
+            // First charge.refunded webhook carries the partial refund breakdown
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                    assertThat(receiver.received()).hasSize(2));
+            LocalWebhookReceiver.ReceivedWebhook partialWebhook = receiver.received().get(1);
+            assertThat(partialWebhook.headers().get("x-pix-event")).isEqualTo("charge.refunded");
+            String signedContent = partialWebhook.headers().get("x-pix-timestamp") + "." + partialWebhook.body();
+            assertThat(HmacUtils.verifySha256Header(secret, signedContent, partialWebhook.headers().get("x-pix-signature"))).isTrue();
+            JsonNode partialData = client.json(partialWebhook.body()).get("data");
+            assertThat(partialData.get("status").asText()).isEqualTo("PARTIALLY_REFUNDED");
+            assertThat(partialData.get("refundedAmountCents").asLong()).isEqualTo(3000L);
+            assertThat(partialData.get("totalRefundedCents").asLong()).isEqualTo(3000L);
+            assertThat(partialData.get("remainingAmountCents").asLong()).isEqualTo(7000L);
+
+            // Refund the remaining amount -> REFUNDED
+            ResponseEntity<String> finalRefund = client.postJson("/api/v1/charges/" + txid + "/refund",
+                    auth.token(), "refund-partial-2-" + UUID.randomUUID(), "{\"amountCents\":7000}");
+            assertThat(finalRefund.getStatusCode()).isEqualTo(HttpStatus.OK);
+            JsonNode finalJson = client.json(finalRefund);
+            assertThat(finalJson.get("status").asText()).isEqualTo("REFUNDED");
+            assertThat(finalJson.get("refundedAmountCents").asLong()).isEqualTo(10000L);
+            assertThat(walletBalance(auth)).isZero();
+
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                    assertThat(receiver.received()).hasSize(3));
+            JsonNode finalData = client.json(receiver.received().get(2).body()).get("data");
+            assertThat(finalData.get("status").asText()).isEqualTo("REFUNDED");
+            assertThat(finalData.get("remainingAmountCents").asLong()).isZero();
+
+            // Fully refunded charge cannot be refunded again
+            ResponseEntity<String> afterFull = client.postJson("/api/v1/charges/" + txid + "/refund",
+                    auth.token(), "refund-after-" + UUID.randomUUID(), "");
+            assertThat(afterFull.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+            assertThat(client.json(afterFull).get("code").asText()).isEqualTo("CHARGE_ALREADY_REFUNDED");
+
+            JsonNode ledger = client.json(client.get("/api/v1/wallet/ledger?size=50", auth.token()));
+            long refundDebits = 0;
+            for (JsonNode entry : ledger.get("content")) {
+                if ("REFUND_DEBIT".equals(entry.get("type").asText())) {
+                    refundDebits++;
+                }
+            }
+            assertThat(refundDebits).isEqualTo(2);
+            assertThat(client.json(client.get("/api/v1/wallet/reconciliation", auth.token())).get("consistent").asBoolean()).isTrue();
+        }
+    }
+
+    @Test
+    void qrCodeEndpointReturnsPngWithRequestedSizeForOwnerOnly() {
+        ApiTestClient.AuthSession owner = client.registerAndLogin("qr-owner");
+        ApiTestClient.AuthSession other = client.registerAndLogin("qr-other");
+        String txid = createCharge(owner, 5200L, "QR charge");
+
+        ResponseEntity<byte[]> response = client.getBinary("/api/v1/charges/" + txid + "/qrcode?size=256", owner.token());
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getHeaders().getContentType()).isNotNull();
+        assertThat(response.getHeaders().getContentType().toString()).startsWith("image/png");
+        byte[] png = response.getBody();
+        assertThat(png).isNotNull();
+        assertThat(png.length).isGreaterThan(500);
+        assertThat(png).startsWith((byte) 0x89, (byte) 0x50, (byte) 0x4E, (byte) 0x47, (byte) 0x0D, (byte) 0x0A, (byte) 0x1A, (byte) 0x0A);
+        // PNG IHDR chunk: width and height are 4-byte big-endian integers at offsets 16 and 20
+        assertThat(ByteBuffer.wrap(png, 16, 4).getInt()).isEqualTo(256);
+        assertThat(ByteBuffer.wrap(png, 20, 4).getInt()).isEqualTo(256);
+
+        ResponseEntity<byte[]> invalidSize = client.getBinary("/api/v1/charges/" + txid + "/qrcode?size=10", owner.token());
+        assertThat(invalidSize.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(client.json(new String(invalidSize.getBody(), StandardCharsets.UTF_8)).get("code").asText())
+                .isEqualTo("INVALID_QR_SIZE");
+
+        ResponseEntity<byte[]> fromOtherMerchant = client.getBinary("/api/v1/charges/" + txid + "/qrcode", other.token());
+        assertThat(fromOtherMerchant.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+
+        ResponseEntity<byte[]> withoutToken = client.getBinary("/api/v1/charges/" + txid + "/qrcode", null);
+        assertThat(withoutToken.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void webhookStatsAndBulkDeadLetterReplayWork() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("stats");
+        try (LocalWebhookReceiver receiver = new LocalWebhookReceiver(500)) {
+            subscribe(auth, receiver.url());
+            String txid = createCharge(auth, 2100L, "Stats charge");
+            assertThat(client.postJson("/api/v1/demo/psp/" + txid + "/pay", auth.token(), null, "").getStatusCode())
+                    .isEqualTo(HttpStatus.ACCEPTED);
+
+            Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+                JsonNode stats = client.json(client.get("/api/v1/webhooks/deliveries/stats", auth.token()));
+                assertThat(stats.get("total").asLong()).isEqualTo(1L);
+                assertThat(stats.get("deadLetter").asLong()).isEqualTo(1L);
+                assertThat(stats.get("delivered").asLong()).isZero();
+                assertThat(stats.get("successRate").asDouble()).isEqualTo(0.0);
+            });
+
+            receiver.setResponseStatus(200);
+            ResponseEntity<String> bulkReplay = client.postJson("/api/v1/webhooks/deliveries/replay-dead-letters", auth.token(), null, "");
+            assertThat(bulkReplay.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+            assertThat(client.json(bulkReplay).get("replayed").asInt()).isEqualTo(1);
+
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                JsonNode stats = client.json(client.get("/api/v1/webhooks/deliveries/stats", auth.token()));
+                assertThat(stats.get("delivered").asLong()).isEqualTo(1L);
+                assertThat(stats.get("deadLetter").asLong()).isZero();
+                assertThat(stats.get("failed").asLong()).isZero();
+                assertThat(stats.get("pending").asLong()).isZero();
+                assertThat(stats.get("successRate").asDouble()).isEqualTo(1.0);
+            });
+            assertThat(receiver.received()).hasSize(4); // 3 failed attempts + 1 successful replay
+
+            ResponseEntity<String> again = client.postJson("/api/v1/webhooks/deliveries/replay-dead-letters", auth.token(), null, "");
+            assertThat(again.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+            assertThat(client.json(again).get("replayed").asInt()).isZero();
         }
     }
 }

@@ -31,12 +31,15 @@ public final class OutboxEvents {
         return OutboxEvent.create(charge.getMerchantId(), charge.getTxid(), CHARGE_PAID, payload, now);
     }
 
-    public static OutboxEvent chargeRefunded(Charge charge, ObjectMapper mapper, Instant now) {
+    public static OutboxEvent chargeRefunded(Charge charge, long refundedAmountCents, ObjectMapper mapper, Instant now) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("txid", charge.getTxid());
         data.put("merchantId", charge.getMerchantId().toString());
         data.put("amountCents", charge.getAmountCents());
         data.put("status", charge.getStatus().name());
+        data.put("refundedAmountCents", refundedAmountCents);
+        data.put("totalRefundedCents", charge.getRefundedAmountCents());
+        data.put("remainingAmountCents", charge.remainingRefundableCents());
         data.put("refundedAt", charge.getRefundedAt().toString());
         String payload = envelope(mapper, CHARGE_REFUNDED, now, data);
         return OutboxEvent.create(charge.getMerchantId(), charge.getTxid(), CHARGE_REFUNDED, payload, now);

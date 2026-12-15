@@ -2,6 +2,7 @@ package com.crubellati.pixgateway.web;
 
 import com.crubellati.pixgateway.common.ApiException;
 import com.crubellati.pixgateway.domain.InsufficientFundsException;
+import com.crubellati.pixgateway.domain.RefundExceedsRemainingException;
 import com.crubellati.pixgateway.web.dto.ErrorResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
@@ -39,6 +40,15 @@ public class ApiExceptionHandler {
         details.put("availableBalanceCents", ex.getAvailableBalanceCents());
         details.put("requestedAmountCents", ex.getRequestedAmountCents());
         return build(HttpStatus.UNPROCESSABLE_ENTITY, "INSUFFICIENT_FUNDS", "Insufficient wallet balance", request, details);
+    }
+
+    @ExceptionHandler(RefundExceedsRemainingException.class)
+    public ResponseEntity<ErrorResponse> handleRefundExceedsRemaining(RefundExceedsRemainingException ex, HttpServletRequest request) {
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("remainingRefundableCents", ex.getRemainingRefundableCents());
+        details.put("requestedAmountCents", ex.getRequestedAmountCents());
+        return build(HttpStatus.UNPROCESSABLE_ENTITY, "REFUND_EXCEEDS_REMAINING",
+                "Refund amount exceeds the remaining refundable amount", request, details);
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
