@@ -10,5 +10,6 @@ target/
 .project
 .settings/
 
+.env
 *.log
 .DS_Store

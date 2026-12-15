@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pix Payment Gateway · Dashboard</title>
+  <style>
+    :root {
+      --bg: #070d18;
+      --bg-2: #0c1526;
+      --card: #111c31;
+      --card-2: #16233c;
+      --border: #22314f;
+      --text: #e6edf7;
+      --muted: #8ea3c2;
+      --accent: #32bcad;
+      --accent-2: #10b981;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --blue: #60a5fa;
+      --purple: #c084fc;
+      --radius: 14px;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; color: var(--text); min-height: 100vh;
+      background:
+        radial-gradient(900px 500px at 85% -10%, rgba(50, 188, 173, .14), transparent 60%),
+        radial-gradient(700px 400px at 0% 0%, rgba(96, 165, 250, .10), transparent 55%),
+        var(--bg);
+    }
+    .hidden { display: none !important; }
+    code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 18px 28px; border-bottom: 1px solid var(--border);
+      background: rgba(7, 13, 24, .75); backdrop-filter: blur(8px);
+      position: sticky; top: 0; z-index: 10;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 40px; height: 40px; border-radius: 11px; display: grid; place-items: center;
+      background: linear-gradient(135deg, var(--accent), #1d7f74); color: #04131a;
+      font-weight: 800; font-size: 20px;
+    }
+    .brand h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+    .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+    .top-right { display: flex; align-items: center; gap: 10px; }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
+      border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; background: var(--card);
+    }
+    .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .pill.ok { color: #a7f3d0; border-color: rgba(16, 185, 129, .4); }
+    .pill.ok::before { background: var(--accent-2); box-shadow: 0 0 10px var(--accent-2); }
+    .pill.live { color: #a7f3d0; border-color: rgba(16, 185, 129, .35); padding: 2px 8px; }
+    .pill.live::before { background: var(--accent-2); }
+    .pill.off::before { background: var(--amber); }
+
+    main { max-width: 1240px; margin: 0 auto; padding: 26px 20px 60px; }
+
+    .card {
+      background: linear-gradient(180deg, var(--card), var(--card-2));
+      border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 20px; box-shadow: 0 18px 40px rgba(0, 0, 0, .25);
+    }
+    .card h2 { margin: 0 0 14px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+    .muted { color: var(--muted); font-size: 12.5px; }
+
+    .login-wrap { display: grid; place-items: center; min-height: 70vh; }
+    .login-card { width: 100%; max-width: 420px; padding: 28px; }
+    .login-card h2 { font-size: 20px; margin-bottom: 6px; }
+    .field { margin-top: 14px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    input, textarea, select {
+      width: 100%; background: #0a1324; border: 1px solid var(--border); color: var(--text);
+      border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none;
+    }
+    input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(50, 188, 173, .15); }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      border: 1px solid transparent; border-radius: 10px; padding: 9px 14px;
+      font-size: 13px; font-weight: 600; cursor: pointer; color: #04131a;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      transition: filter .15s ease, transform .05s ease;
+    }
+    .btn:hover { filter: brightness(1.08); }
+    .btn:active { transform: translateY(1px); }
+    .btn:disabled { opacity: .55; cursor: not-allowed; }
+    .btn.secondary { background: #1a2b49; color: var(--text); border-color: var(--border); }
+    .btn.ghost { background: transparent; color: var(--text); border-color: var(--border); }
+    .btn.danger { background: #3a1720; color: #fecaca; border-color: #7f1d1d; }
+    .btn.sm { padding: 5px 9px; font-size: 12px; border-radius: 8px; }
+    .btn.full { width: 100%; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .row.end { justify-content: flex-end; }
+    .grow { flex: 1; }
+
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 16px; }
+    .stat { padding: 16px 18px; }
+    .stat .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
+    .stat .value { font-size: 26px; font-weight: 750; margin-top: 6px; letter-spacing: -.3px; }
+    .stat .value.green { color: #6ee7b7; }
+
+    .grid { display: grid; gap: 16px; margin-bottom: 16px; }
+    .grid.two { grid-template-columns: 1.15fr 1fr; }
+    .grid.two-equal { grid-template-columns: 1fr 1fr; }
+    @media (max-width: 920px) {
+      .stats, .grid.two, .grid.two-equal { grid-template-columns: 1fr; }
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { text-align: left; color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; padding: 8px 8px; border-bottom: 1px solid var(--border); }
+    td { padding: 10px 8px; border-bottom: 1px solid rgba(34, 49, 79, .55); vertical-align: middle; }
+    tr:last-child td { border-bottom: none; }
+    td.actions { white-space: nowrap; }
+    td.actions .btn { margin-right: 4px; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 700;
+      padding: 3px 8px; border-radius: 999px; letter-spacing: .3px;
+      border: 1px solid transparent; white-space: nowrap;
+    }
+    .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .b-PENDING { color: #fcd34d; background: rgba(251, 191, 36, .10); border-color: rgba(251, 191, 36, .3); }
+    .b-PAID, .b-DELIVERED { color: #6ee7b7; background: rgba(16, 185, 129, .12); border-color: rgba(16, 185, 129, .35); }
+    .b-REFUNDED { color: #c4b5fd; background: rgba(192, 132, 252, .12); border-color: rgba(192, 132, 252, .35); }
+    .b-EXPIRED, .b-FAILED { color: #fca5a5; background: rgba(248, 113, 113, .10); border-color: rgba(248, 113, 113, .35); }
+    .b-DEAD_LETTER { color: #fecaca; background: rgba(239, 68, 68, .18); border-color: rgba(239, 68, 68, .5); }
+
+    .pix-box { margin-top: 16px; border: 1px dashed rgba(50, 188, 173, .5); border-radius: 12px; padding: 14px; background: rgba(50, 188, 173, .06); }
+    .pix-box .payload { margin: 10px 0; font-size: 12px; line-height: 1.5; word-break: break-all; color: #c9f5ef; max-height: 96px; overflow: auto; }
+    .balance { font-size: 34px; font-weight: 800; letter-spacing: -.5px; color: #6ee7b7; margin: 4px 0 12px; }
+
+    .event-log { max-height: 270px; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+    .event-item { font-size: 12.5px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: rgba(10, 19, 36, .6); }
+    .event-time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11.5px; }
+    .empty { color: var(--muted); font-size: 13px; padding: 14px 4px; }
+
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 50; max-width: 380px;
+      padding: 12px 16px; border-radius: 12px; font-size: 13.5px; font-weight: 500;
+      background: #10233d; border: 1px solid var(--border); box-shadow: 0 12px 30px rgba(0, 0, 0, .45);
+    }
+    .toast.ok { border-color: rgba(16, 185, 129, .5); color: #a7f3d0; }
+    .toast.error { border-color: rgba(248, 113, 113, .55); color: #fecaca; }
+    footer { text-align: center; color: var(--muted); font-size: 12px; padding: 10px 0 30px; }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">P</div>
+    <div>
+      <h1>Pix Payment Gateway</h1>
+      <p>Motor de transações Pix · assíncrono, idempotente e resiliente</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span id="conn" class="pill">desconectado</span>
+    <a class="btn ghost sm" href="/swagger-ui.html" target="_blank" rel="noopener">Swagger</a>
+    <button id="btnLogout" class="btn secondary sm hidden" type="button">Sair</button>
+  </div>
+</header>
+
+<main>
+  <!-- ================= LOGIN ================= -->
+  <section id="loginView" class="login-wrap">
+    <div class="card login-card">
+      <h2>Entrar no dashboard</h2>
+      <p class="muted">Use as credenciais de demonstração pré-preenchidas (seed automático).</p>
+      <form id="loginForm">
+        <div class="field">
+          <label for="email">E-mail</label>
+          <input id="email" type="email" value="demo@pixgateway.dev" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="password">Senha</label>
+          <input id="password" type="password" value="demo1234" autocomplete="current-password" required>
+        </div>
+        <div class="field">
+          <button class="btn full" type="submit">Entrar</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- ================= APP ================= -->
+  <section id="appView" class="hidden">
+    <div class="stats">
+      <div class="card stat">
+        <div class="label">Saldo da carteira</div>
+        <div id="statBalance" class="value green">R$ 0,00</div>
+      </div>
+      <div class="card stat">
+        <div class="label">Cobranças</div>
+        <div id="statCharges" class="value">0</div>
+      </div>
+      <div class="card stat">
+        <div class="label">Webhooks entregues</div>
+        <div id="statDelivered" class="value">0</div>
+      </div>
+    </div>
+
+    <div class="grid two">
+      <div class="card">
+        <h2>Nova cobrança Pix</h2>
+        <form id="chargeForm" class="row" style="align-items:flex-end">
+          <div style="width:150px">
+            <label for="amount">Valor (R$)</label>
+            <input id="amount" type="number" min="0.01" step="0.01" value="123.45" required>
+          </div>
+          <div class="grow">
+            <label for="description">Descrição</label>
+            <input id="description" type="text" maxlength="140" placeholder="Ex.: Smartphone Galaxy S23" value="Pedido de demonstração">
+          </div>
+          <button class="btn" type="submit">Criar cobrança</button>
+        </form>
+        <div id="newChargeBox" class="pix-box hidden">
+          <div class="row" style="justify-content:space-between">
+            <strong>Pix copia e cola</strong>
+            <span id="newChargeStatus" class="badge b-PENDING">PENDING</span>
+          </div>
+          <div id="newChargePayload" class="payload mono"></div>
+          <div class="row">
+            <span class="muted mono" id="newChargeTxid"></span>
+            <span class="grow"></span>
+            <button class="btn secondary sm" type="button" data-action="copy-new">Copiar código</button>
+            <button class="btn sm" type="button" data-action="pay-new">Simular pagamento (PSP)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Carteira</h2>
+        <div class="muted">Saldo disponível</div>
+        <div id="walletBalance" class="balance">R$ 0,00</div>
+        <form id="payoutForm" class="row" style="align-items:flex-end">
+          <div class="grow">
+            <label for="payoutAmount">Solicitar saque Pix simulado (R$)</label>
+            <input id="payoutAmount" type="number" min="0.01" step="0.01" value="50.00" required>
+          </div>
+          <button class="btn secondary" type="submit">Sacar</button>
+        </form>
+        <p class="muted" style="margin:10px 0 0">O saque usa <code>@Version</code> (optimistic locking): requisições concorrentes nunca deixam o saldo negativo.</p>
+      </div>
+    </div>
+
+    <div class="grid two-equal">
+      <div class="card">
+        <h2>Cobranças <span class="muted" style="font-weight:400">(últimas 10)</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Txid</th><th>Valor</th><th>Status</th><th>Ações</th></tr></thead>
+            <tbody id="chargesBody"><tr><td colspan="4" class="empty">Carregando…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Entregas de webhook</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Evento</th><th>Status</th><th>Tentativas</th><th>Último HTTP</th><th></th></tr></thead>
+            <tbody id="deliveriesBody"><tr><td colspan="5" class="empty">Carregando…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid two-equal">
+      <div class="card">
+        <h2>Extrato da carteira (ledger)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Tipo</th><th>Valor</th><th>Saldo após</th><th>Quando</th></tr></thead>
+            <tbody id="ledgerBody"><tr><td colspan="4" class="empty">Carregando…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Eventos em tempo real <span class="pill live">SSE</span></h2>
+        <div id="eventLog" class="event-log"><div class="empty">Aguardando eventos de pagamento…</div></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  Pix Payment Gateway ·
+  <a href="/swagger-ui.html" target="_blank" rel="noopener">OpenAPI / Swagger</a> ·
+  <a href="/actuator/health" target="_blank" rel="noopener">Health</a> ·
+  <a href="/actuator/prometheus" target="_blank" rel="noopener">Métricas</a>
+</footer>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(() => {
+  const $ = (sel) => document.querySelector(sel);
+  const state = { token: localStorage.getItem('pixgw_token') || null, charges: [], newCharge: null, eventsource: null, refreshTimer: null };
+  const STATUS_LABEL = { PENDING: 'PENDING', PAID: 'PAID', REFUNDED: 'REFUNDED', EXPIRED: 'EXPIRED', DELIVERED: 'DELIVERED', FAILED: 'FAILED', DEAD_LETTER: 'DEAD_LETTER' };
+
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function money(cents) {
+    return (Number(cents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  }
+  function shortId(id) {
+    const s = String(id || '');
+    return s.length > 14 ? s.slice(0, 8) + '…' + s.slice(-4) : s;
+  }
+  function newKey() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'key-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+  }
+  function timeLabel(value) {
+    if (!value) return '—';
+    try { return new Date(value).toLocaleTimeString('pt-BR'); } catch { return value; }
+  }
+  function badge(status) {
+    const cls = 'b-' + String(status || 'PENDING');
+    return `<span class="badge ${cls}">${escapeHtml(STATUS_LABEL[status] || status)}</span>`;
+  }
+  let toastTimer = null;
+  function toast(message, type = 'ok') {
+    const el = $('#toast');
+    el.textContent = message;
+    el.className = 'toast ' + (type === 'error' ? 'error' : 'ok');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
+  }
+  function setConn(text, ok) {
+    const el = $('#conn');
+    el.textContent = text;
+    el.className = 'pill ' + (ok ? 'ok' : 'off');
+  }
+
+  async function api(path, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    const response = await fetch(path, Object.assign({}, options, { headers }));
+    const text = await response.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (response.status === 401 && state.token && !path.startsWith('/api/v1/auth/')) {
+      logout();
+      throw new Error('Sessão expirada, faça login novamente');
+    }
+    if (!response.ok) {
+      const message = (data && (data.message || data.code)) || ('HTTP ' + response.status);
+      const error = new Error(message);
+      error.code = data && data.code;
+      throw error;
+    }
+    return { data, response };
+  }
+
+  // ------------------------------------------------------------------ login/logout
+  async function doLogin(email, password) {
+    const { data } = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+    state.token = data.accessToken;
+    localStorage.setItem('pixgw_token', state.token);
+    enterApp();
+  }
+  function logout() {
+    state.token = null;
+    localStorage.removeItem('pixgw_token');
+    if (state.eventsource) { state.eventsource.close(); state.eventsource = null; }
+    if (state.refreshTimer) { clearInterval(state.refreshTimer); state.refreshTimer = null; }
+    $('#appView').classList.add('hidden');
+    $('#loginView').classList.remove('hidden');
+    $('#btnLogout').classList.add('hidden');
+    setConn('desconectado', false);
+  }
+  function enterApp() {
+    $('#loginView').classList.add('hidden');
+    $('#appView').classList.remove('hidden');
+    $('#btnLogout').classList.remove('hidden');
+    startSse();
+    refreshAll();
+    if (state.refreshTimer) clearInterval(state.refreshTimer);
+    state.refreshTimer = setInterval(() => refreshAll(true), 4000);
+  }
+
+  // ------------------------------------------------------------------ data loading
+  async function refreshAll(silent = false) {
+    try {
+      await Promise.all([loadWallet(), loadCharges(), loadDeliveries(), loadLedger()]);
+    } catch (error) {
+      if (!silent) toast(error.message, 'error');
+    }
+  }
+  async function loadWallet() {
+    const { data } = await api('/api/v1/wallet');
+    $('#walletBalance').textContent = money(data.balanceCents);
+    $('#statBalance').textContent = money(data.balanceCents);
+  }
+  async function loadCharges() {
+    const { data } = await api('/api/v1/charges?size=10');
+    state.charges = data.content || [];
+    $('#statCharges').textContent = data.totalElements ?? state.charges.length;
+    const body = $('#chargesBody');
+    if (!state.charges.length) {
+      body.innerHTML = '<tr><td colspan="4" class="empty">Nenhuma cobrança ainda. Crie a primeira acima.</td></tr>';
+      return;
+    }
+    body.innerHTML = state.charges.map((charge) => {
+      const actions = [];
+      if (charge.status === 'PENDING') {
+        actions.push(`<button class="btn sm" type="button" data-action="pay" data-id="${escapeHtml(charge.txid)}">Pagar (PSP)</button>`);
+        actions.push(`<button class="btn secondary sm" type="button" data-action="copy" data-id="${escapeHtml(charge.txid)}">Copiar Pix</button>`);
+      }
+      if (charge.status === 'PAID') {
+        actions.push(`<button class="btn danger sm" type="button" data-action="refund" data-id="${escapeHtml(charge.txid)}">Reembolsar</button>`);
+      }
+      return `<tr>
+        <td><span class="mono" title="${escapeHtml(charge.txid)}">${escapeHtml(shortId(charge.txid))}</span><div class="muted">${escapeHtml(charge.description || '—')}</div></td>
+        <td><strong>${money(charge.amountCents)}</strong></td>
+        <td>${badge(charge.status)}</td>
+        <td class="actions">${actions.join('') || '<span class="muted">—</span>'}</td>
+      </tr>`;
+    }).join('');
+  }
+  async function loadDeliveries() {
+    const { data } = await api('/api/v1/webhooks/deliveries?size=10');
+    const deliveries = data.content || [];
+    const delivered = deliveries.filter((d) => d.status === 'DELIVERED').length;
+    $('#statDelivered').textContent = String(delivered);
+    const body = $('#deliveriesBody');
+    if (!deliveries.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">Nenhum webhook disparado ainda. Pague uma cobrança para ver o fluxo.</td></tr>';
+      return;
+    }
+    body.innerHTML = deliveries.map((delivery) => {
+      const canReplay = delivery.status !== 'DELIVERED';
+      return `<tr>
+        <td>${escapeHtml(delivery.eventType)}<div class="muted mono">${escapeHtml(shortId(delivery.eventId))}</div></td>
+        <td>${badge(delivery.status)}</td>
+        <td>${delivery.attempts}/${delivery.maxAttempts}</td>
+        <td>${delivery.lastStatusCode ?? '—'}</td>
+        <td class="actions">${canReplay ? `<button class="btn secondary sm" type="button" data-action="replay" data-id="${escapeHtml(delivery.id)}">Replay</button>` : ''}</td>
+      </tr>`;
+    }).join('');
+  }
+  async function loadLedger() {
+    const { data } = await api('/api/v1/wallet/ledger?size=8');
+    const entries = data.content || [];
+    const body = $('#ledgerBody');
+    if (!entries.length) {
+      body.innerHTML = '<tr><td colspan="4" class="empty">Sem lançamentos.</td></tr>';
+      return;
+    }
+    body.innerHTML = entries.map((entry) => `<tr>
+      <td>${escapeHtml(entry.type)}<div class="muted">${escapeHtml(entry.description || '')}</div></td>
+      <td>${entry.type.includes('CREDIT') ? '+' : '−'} ${money(entry.amountCents)}</td>
+      <td>${money(entry.balanceAfterCents)}</td>
+      <td>${timeLabel(entry.createdAt)}</td>
+    </tr>`).join('');
+  }
+
+  // ------------------------------------------------------------------ actions
+  async function createCharge(event) {
+    event.preventDefault();
+    const amountCents = Math.round(parseFloat($('#amount').value) * 100);
+    if (!amountCents || amountCents <= 0) { toast('Informe um valor válido', 'error'); return; }
+    try {
+      const { data } = await api('/api/v1/charges', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': newKey() },
+        body: JSON.stringify({ amountCents, description: $('#description').value || null })
+      });
+      state.newCharge = data;
+      $('#newChargeBox').classList.remove('hidden');
+      $('#newChargePayload').textContent = data.pixCopiaECola;
+      $('#newChargeTxid').textContent = 'txid ' + data.txid;
+      $('#newChargeStatus').outerHTML = `<span id="newChargeStatus" class="badge b-${escapeHtml(data.status)}">${escapeHtml(data.status)}</span>`;
+      toast('Cobrança criada: ' + money(data.amountCents));
+      refreshAll(true);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function payCharge(txid) {
+    try {
+      await api('/api/v1/demo/psp/' + encodeURIComponent(txid) + '/pay', { method: 'POST' });
+      toast('PSP simulado confirmou o pagamento: processamento assíncrono em andamento…');
+      setTimeout(() => refreshAll(true), 700);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function refundCharge(txid) {
+    try {
+      await api('/api/v1/charges/' + encodeURIComponent(txid) + '/refund', {
+        method: 'POST', headers: { 'Idempotency-Key': newKey() }
+      });
+      toast('Reembolso efetuado e webhook charge.refunded enfileirado');
+      setTimeout(() => refreshAll(true), 700);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function replayDelivery(id) {
+    try {
+      await api('/api/v1/webhooks/deliveries/' + encodeURIComponent(id) + '/replay', { method: 'POST' });
+      toast('Entrega reenfileirada para replay');
+      setTimeout(() => refreshAll(true), 700);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function payout(event) {
+    event.preventDefault();
+    const amountCents = Math.round(parseFloat($('#payoutAmount').value) * 100);
+    if (!amountCents || amountCents <= 0) { toast('Informe um valor válido', 'error'); return; }
+    try {
+      const { data } = await api('/api/v1/wallet/payouts', {
+        method: 'POST', headers: { 'Idempotency-Key': newKey() }, body: JSON.stringify({ amountCents })
+      });
+      toast('Saque efetuado. Novo saldo: ' + money(data.balanceAfterCents));
+      refreshAll(true);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('Código Pix copiado para a área de transferência');
+    } catch {
+      const area = document.createElement('textarea');
+      area.value = text; document.body.appendChild(area); area.select();
+      try { document.execCommand('copy'); toast('Código Pix copiado'); } catch { toast('Não foi possível copiar', 'error'); }
+      document.body.removeChild(area);
+    }
+  }
+
+  // ------------------------------------------------------------------ realtime (SSE)
+  function startSse() {
+    if (state.eventsource) state.eventsource.close();
+    setConn('conectando SSE…', false);
+    const source = new EventSource('/api/v1/events?access_token=' + encodeURIComponent(state.token));
+    state.eventsource = source;
+    source.addEventListener('connected', () => setConn('tempo real conectado', true));
+    source.addEventListener('charge.updated', (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        appendEvent(payload);
+        refreshAll(true);
+      } catch { /* ignore malformed event */ }
+    });
+    source.onerror = () => setConn('reconectando SSE…', false);
+  }
+  function appendEvent(payload) {
+    const log = $('#eventLog');
+    const empty = log.querySelector('.empty');
+    if (empty) empty.remove();
+    const data = payload.data || {};
+    const item = document.createElement('div');
+    item.className = 'event-item';
+    item.innerHTML = `<span class="event-time">${timeLabel(payload.createdAt || new Date().toISOString())}</span>
+      ${badge(data.status || 'PAID')}
+      <span><strong>${escapeHtml(payload.type || 'event')}</strong> · txid <span class="mono">${escapeHtml(shortId(data.txid))}</span> · ${money(data.amountCents)}</span>`;
+    log.prepend(item);
+    while (log.children.length > 30) log.removeChild(log.lastChild);
+  }
+
+  // ------------------------------------------------------------------ wiring
+  document.addEventListener('DOMContentLoaded', () => {
+    $('#loginForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      try { await doLogin($('#email').value.trim(), $('#password').value); }
+      catch (error) { toast(error.message, 'error'); }
+    });
+    $('#btnLogout').addEventListener('click', logout);
+    $('#chargeForm').addEventListener('submit', createCharge);
+    $('#payoutForm').addEventListener('submit', payout);
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-action]');
+      if (!button) return;
+      const action = button.dataset.action;
+      const id = button.dataset.id;
+      if (action === 'pay') payCharge(id);
+      else if (action === 'refund') refundCharge(id);
+      else if (action === 'replay') replayDelivery(id);
+      else if (action === 'copy') {
+        const charge = state.charges.find((c) => c.txid === id);
+        if (charge) copyText(charge.pixCopiaECola);
+      } else if (action === 'copy-new') {
+        if (state.newCharge) copyText(state.newCharge.pixCopiaECola);
+      } else if (action === 'pay-new') {
+        if (state.newCharge) payCharge(state.newCharge.txid);
+      }
+    });
+    if (state.token) enterApp();
+  });
+})();
+</script>
+</body>
+</html>
