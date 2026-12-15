@@ -231,9 +231,11 @@ Sobe em `http://localhost:8080` com as mesmas credenciais demo. O profile defaul
 
 ### Opção 3 — Imagem Docker publicada no GHCR
 
-Cada push na `main` constrói e publica a imagem via GitHub Actions (`docker-publish.yml`):
+Cada push na `main` (e tags `v*`) constrói e publica a imagem multi-stage via GitHub Actions (`docker-publish.yml`) em `ghcr.io/crubellati/pix-payment-gateway` (tags `main`, `sha-<commit>` e, para tags de release, `1.0.0` etc.):
 
 ```bash
+# Se o pacote estiver privado no GHCR, autentique-se antes (PAT com read:packages):
+# docker login ghcr.io -u Crubellati
 docker pull ghcr.io/crubellati/pix-payment-gateway:main
 docker run --rm -p 8080:8080 -e SPRING_PROFILES_ACTIVE=docker \
   -e DB_HOST=host.docker.internal -e REDIS_HOST=host.docker.internal -e RABBITMQ_HOST=host.docker.internal \
