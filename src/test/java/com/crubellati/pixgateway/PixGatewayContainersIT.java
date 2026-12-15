@@ -6,11 +6,9 @@ import com.crubellati.pixgateway.support.LocalWebhookReceiver;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.awaitility.Awaitility;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -72,6 +70,9 @@ class PixGatewayContainersIT {
         registry.add("app.rate-limit.capacity", () -> "100000");
         registry.add("app.rate-limit.auth-capacity", () -> "100000");
         registry.add("app.charges.expiry-interval-ms", () -> "600000");
+        // Fail fast if containers stop before the JVM shutdown hook closes the Spring context
+        registry.add("spring.datasource.hikari.connection-timeout", () -> "1500");
+        registry.add("spring.datasource.hikari.validation-timeout", () -> "1000");
     }
 
     @LocalServerPort
@@ -79,21 +80,6 @@ class PixGatewayContainersIT {
 
     @Autowired
     private ObjectMapper objectMapper;
-
-    private static ConfigurableApplicationContext applicationContext;
-
-    @Autowired
-    void captureApplicationContext(ConfigurableApplicationContext context) {
-        applicationContext = context;
-    }
-
-    /** Close the Spring context while containers are still running for a clean, fast shutdown. */
-    @AfterAll
-    static void closeApplicationContext() {
-        if (applicationContext != null) {
-            applicationContext.close();
-        }
-    }
 
     @Test
     void fullPaymentFlowRunsOnPostgresRedisAndRabbitMq() throws Exception {
