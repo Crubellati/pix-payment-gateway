@@ -20,7 +20,7 @@ class HmacUtilsTest {
 
     @Test
     void verifiesSha256PrefixedHeader() {
-        String secret = "whsec_test";
+        String secret = "unit-test-hmac-secret";
         String data = "1700000000.{\"hello\":\"world\"}";
         String header = "sha256=" + HmacUtils.hmacSha256Hex(secret, data);
 

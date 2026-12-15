@@ -78,7 +78,7 @@ class WebhookFanoutServiceTest {
         OutboxEvent event = outboxEvent("charge.paid");
         UUID eventId = UUID.fromString(objectMapper.readTree(event.getPayload()).get("id").asText());
         WebhookSubscription subscription = WebhookSubscription.create(
-                merchantId, "https://merchant.test/hook", "whsec_x", "charge.paid,charge.refunded", NOW);
+                merchantId, "https://merchant.test/hook", "unit-test-secret", "charge.paid,charge.refunded", NOW);
         when(outboxRepository.findById(event.getId())).thenReturn(Optional.of(event));
         when(subscriptionRepository.findByMerchantIdAndActiveTrue(merchantId)).thenReturn(List.of(subscription));
         when(deliveryRepository.existsByEventIdAndSubscriptionId(eventId, subscription.getId())).thenReturn(false);
@@ -100,7 +100,7 @@ class WebhookFanoutServiceTest {
     void skipsSubscriptionThatDoesNotSubscribeToEventType() {
         OutboxEvent event = outboxEvent("charge.refunded");
         WebhookSubscription subscription = WebhookSubscription.create(
-                merchantId, "https://merchant.test/hook", "whsec_x", "charge.paid", NOW);
+                merchantId, "https://merchant.test/hook", "unit-test-secret", "charge.paid", NOW);
         when(outboxRepository.findById(event.getId())).thenReturn(Optional.of(event));
         when(subscriptionRepository.findByMerchantIdAndActiveTrue(merchantId)).thenReturn(List.of(subscription));
 
@@ -115,7 +115,7 @@ class WebhookFanoutServiceTest {
         OutboxEvent event = outboxEvent("charge.paid");
         UUID eventId = UUID.fromString(objectMapper.readTree(event.getPayload()).get("id").asText());
         WebhookSubscription subscription = WebhookSubscription.create(
-                merchantId, "https://merchant.test/hook", "whsec_x", "*", NOW);
+                merchantId, "https://merchant.test/hook", "unit-test-secret", "*", NOW);
         when(outboxRepository.findById(event.getId())).thenReturn(Optional.of(event));
         when(subscriptionRepository.findByMerchantIdAndActiveTrue(merchantId)).thenReturn(List.of(subscription));
         when(deliveryRepository.existsByEventIdAndSubscriptionId(eventId, subscription.getId())).thenReturn(true);

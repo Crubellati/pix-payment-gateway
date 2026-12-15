@@ -132,7 +132,7 @@ class WebhookDeliveryServiceTest {
     }
 
     private WebhookDelivery newDelivery(String url, int maxAttempts) {
-        WebhookSubscription subscription = WebhookSubscription.create(merchantId, url, "whsec_test_secret", "*", clock.instant());
+        WebhookSubscription subscription = WebhookSubscription.create(merchantId, url, "unit-test-webhook-secret", "*", clock.instant());
         subscriptions.put(subscription.getId(), subscription);
         WebhookDelivery delivery = WebhookDelivery.create(subscription.getId(), merchantId, UUID.randomUUID(),
                 "charge.paid", "{\"id\":\"evt_1\",\"type\":\"charge.paid\"}", maxAttempts, clock.instant());
@@ -160,7 +160,7 @@ class WebhookDeliveryServiceTest {
         String timestamp = headers.get("X-Pix-Timestamp");
         assertThat(headers.get("X-Pix-Event")).isEqualTo("charge.paid");
         assertThat(headers.get("X-Pix-Signature"))
-                .isEqualTo("sha256=" + HmacUtils.hmacSha256Hex("whsec_test_secret", timestamp + "." + bodyCaptor.getValue()));
+                .isEqualTo("sha256=" + HmacUtils.hmacSha256Hex("unit-test-webhook-secret", timestamp + "." + bodyCaptor.getValue()));
         verify(messageBus, never()).publish(eq(QueueNames.WEBHOOK_DLQ), anyString());
     }
 
