@@ -10,6 +10,7 @@ import com.crubellati.pixgateway.messaging.MessageBus;
 import com.crubellati.pixgateway.messaging.QueueNames;
 import com.crubellati.pixgateway.repository.WebhookDeliveryRepository;
 import com.crubellati.pixgateway.repository.WebhookSubscriptionRepository;
+import com.crubellati.pixgateway.security.SecretCipher;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -46,6 +47,7 @@ public class WebhookDeliveryService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
     private final AppProperties properties;
+    private final SecretCipher secretCipher;
     private final Clock clock;
     private final MeterRegistry meterRegistry;
 
@@ -57,6 +59,7 @@ public class WebhookDeliveryService {
                                   ObjectMapper objectMapper,
                                   TransactionTemplate transactionTemplate,
                                   AppProperties properties,
+                                  SecretCipher secretCipher,
                                   Clock clock,
                                   MeterRegistry meterRegistry) {
         this.deliveryRepository = deliveryRepository;
@@ -67,6 +70,7 @@ public class WebhookDeliveryService {
         this.objectMapper = objectMapper;
         this.transactionTemplate = transactionTemplate;
         this.properties = properties;
+        this.secretCipher = secretCipher;
         this.clock = clock;
         this.meterRegistry = meterRegistry;
     }
@@ -130,7 +134,7 @@ public class WebhookDeliveryService {
         }
         delivery.claim(now, now.plus(properties.getWebhooks().getVisibilityTimeout()));
         deliveryRepository.saveAndFlush(delivery);
-        return new DeliveryClaim(delivery.getId(), subscription.getUrl(), subscription.getSecret(),
+        return new DeliveryClaim(delivery.getId(), subscription.getUrl(), secretCipher.decrypt(subscription.getSecret()),
                 delivery.getEventType(), delivery.getEventId(), delivery.getPayload(),
                 delivery.getAttempts(), delivery.getMaxAttempts());
     }

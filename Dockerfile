@@ -4,12 +4,11 @@
 FROM maven:3.9.9-eclipse-temurin-21 AS build
 WORKDIR /workspace
 
-# Cache dependencies first
 COPY pom.xml .
-RUN mvn -B -q dependency:go-offline
-
 COPY src src
-RUN mvn -B -q -DskipTests package
+
+# BuildKit cache mount keeps the Maven repository cache between builds without baking it into a layer
+RUN --mount=type=cache,target=/root/.m2 mvn -B -q -DskipTests package
 
 # ---------- Runtime stage ----------
 FROM eclipse-temurin:21-jre-alpine

@@ -11,6 +11,7 @@ import com.crubellati.pixgateway.repository.WalletRepository;
 import com.crubellati.pixgateway.security.AuthPrincipal;
 import com.crubellati.pixgateway.web.dto.LedgerEntryResponse;
 import com.crubellati.pixgateway.web.dto.PayoutResponse;
+import com.crubellati.pixgateway.web.dto.ReconciliationResponse;
 import com.crubellati.pixgateway.web.dto.WalletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,6 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 
 @Service
 public class WalletService {
@@ -57,6 +59,26 @@ public class WalletService {
         }
         Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
         return PageResponse.from(ledgerEntryRepository.findByMerchantId(principal.merchantId(), pageable), LedgerEntryResponse::from);
+    }
+
+    /**
+     * Accounting tie-out: the wallet balance must always equal the signed sum of ledger entries
+     * (credits positive, debits negative).
+     */
+    @Transactional(readOnly = true)
+    public ReconciliationResponse reconciliation(AuthPrincipal principal) {
+        Wallet wallet = walletRepository.findByMerchantId(principal.merchantId())
+                .orElseThrow(() -> ApiException.notFound("WALLET_NOT_FOUND", "Wallet not found"));
+        List<LedgerEntry> entries = ledgerEntryRepository.findByMerchantIdOrderByCreatedAtAscIdAsc(principal.merchantId());
+        long ledgerBalance = 0;
+        for (LedgerEntry entry : entries) {
+            ledgerBalance += switch (entry.getType()) {
+                case CHARGE_CREDIT, ADJUSTMENT_CREDIT -> entry.getAmountCents();
+                case REFUND_DEBIT, PAYOUT_DEBIT -> -entry.getAmountCents();
+            };
+        }
+        return new ReconciliationResponse(wallet.getId(), wallet.getMerchantId(), wallet.getBalanceCents(),
+                ledgerBalance, wallet.getBalanceCents() == ledgerBalance, entries.size());
     }
 
     /**

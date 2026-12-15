@@ -59,6 +59,12 @@ public class WebhookController {
         return ResponseEntity.noContent().build();
     }
 
+    @PostMapping("/subscriptions/{id}/rotate-secret")
+    @Operation(summary = "Gera um novo secret HMAC para a assinatura (retornado em texto puro apenas nesta resposta)")
+    public SubscriptionResponse rotateSecret(@AuthenticationPrincipal AuthPrincipal principal, @PathVariable UUID id) {
+        return webhookService.rotateSecret(principal, id);
+    }
+
     @GetMapping("/deliveries")
     @Operation(summary = "Lista entregas de webhook (PENDING, FAILED, DELIVERED, DEAD_LETTER)")
     public PageResponse<DeliveryResponse> listDeliveries(

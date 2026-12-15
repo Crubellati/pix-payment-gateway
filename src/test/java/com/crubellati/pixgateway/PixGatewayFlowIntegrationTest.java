@@ -1,8 +1,17 @@
 package com.crubellati.pixgateway;
 
 import com.crubellati.pixgateway.common.HmacUtils;
+import com.crubellati.pixgateway.domain.IdempotencyRecord;
+import com.crubellati.pixgateway.domain.OutboxEvent;
+import com.crubellati.pixgateway.domain.WebhookSubscription;
+import com.crubellati.pixgateway.repository.IdempotencyRecordRepository;
+import com.crubellati.pixgateway.repository.OutboxEventRepository;
+import com.crubellati.pixgateway.repository.WebhookSubscriptionRepository;
+import com.crubellati.pixgateway.security.SecretCipher;
+import com.crubellati.pixgateway.service.ChargeService;
 import com.crubellati.pixgateway.service.PixPayloadBuilder;
 import com.crubellati.pixgateway.service.PspWebhookPayload;
+import com.crubellati.pixgateway.service.RetentionScheduler;
 import com.crubellati.pixgateway.support.ApiTestClient;
 import com.crubellati.pixgateway.support.LocalWebhookReceiver;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -16,18 +25,33 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -43,6 +67,27 @@ class PixGatewayFlowIntegrationTest {
 
     @Value("${app.psp.webhook-secret}")
     private String pspSecret;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private ChargeService chargeService;
+
+    @Autowired
+    private IdempotencyRecordRepository idempotencyRecordRepository;
+
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private WebhookSubscriptionRepository webhookSubscriptionRepository;
+
+    @Autowired
+    private RetentionScheduler retentionScheduler;
+
+    @Autowired
+    private SecretCipher secretCipher;
 
     private ApiTestClient client;
 
@@ -369,6 +414,274 @@ class PixGatewayFlowIntegrationTest {
                     auth.token(), null, "");
             assertThat(replayAgain.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
             assertThat(client.json(replayAgain).get("code").asText()).isEqualTo("DELIVERY_ALREADY_DELIVERED");
+        }
+    }
+
+    @Test
+    void concurrentRequestsWithSameIdempotencyKeyCreateOnlyOneCharge() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("idem-race");
+        String key = "race-key-" + UUID.randomUUID();
+        String body = "{\"amountCents\":4321,\"description\":\"Race\"}";
+        int threads = 2;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<ResponseEntity<String>> responses = Collections.synchronizedList(new ArrayList<>());
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < threads; i++) {
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    responses.add(client.postJson("/api/v1/charges", auth.token(), key, body));
+                }));
+            }
+            ready.await();
+            start.countDown();
+            for (Future<?> future : futures) {
+                future.get();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(responses).hasSize(2);
+        for (ResponseEntity<String> response : responses) {
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        }
+        Set<String> txids = responses.stream()
+                .map(response -> client.json(response).get("txid").asText())
+                .collect(Collectors.toSet());
+        assertThat(txids).hasSize(1);
+        long replayed = responses.stream()
+                .filter(response -> "true".equals(response.getHeaders().getFirst("Idempotent-Replayed")))
+                .count();
+        assertThat(replayed).isEqualTo(1);
+
+        JsonNode list = client.json(client.get("/api/v1/charges?size=50", auth.token()));
+        assertThat(list.get("totalElements").asLong()).isEqualTo(1L);
+    }
+
+    @Test
+    void merchantsCannotSeeOrRefundChargesFromOtherMerchants() {
+        ApiTestClient.AuthSession alice = client.registerAndLogin("alice");
+        ApiTestClient.AuthSession bob = client.registerAndLogin("bob");
+        String txid = createCharge(alice, 2500L, "Alice's charge");
+        assertThat(sendPspPaymentConfirmed(UUID.randomUUID().toString(), txid, 2500L).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(getCharge(alice, txid).get("status").asText()).isEqualTo("PAID"));
+
+        ResponseEntity<String> crossGet = client.get("/api/v1/charges/" + txid, bob.token());
+        assertThat(crossGet.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(client.json(crossGet).get("code").asText()).isEqualTo("CHARGE_NOT_FOUND");
+
+        ResponseEntity<String> crossRefund = client.postJson("/api/v1/charges/" + txid + "/refund",
+                bob.token(), "bob-refund-" + UUID.randomUUID(), "");
+        assertThat(crossRefund.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(getCharge(alice, txid).get("status").asText()).isEqualTo("PAID");
+        assertThat(walletBalance(alice)).isEqualTo(2500L);
+        assertThat(walletBalance(bob)).isZero();
+
+        JsonNode bobCharges = client.json(client.get("/api/v1/charges?size=50", bob.token()));
+        assertThat(bobCharges.get("totalElements").asLong()).isZero();
+        JsonNode bobDeliveries = client.json(client.get("/api/v1/webhooks/deliveries?size=10", bob.token()));
+        assertThat(bobDeliveries.get("totalElements").asLong()).isZero();
+    }
+
+    @Test
+    void expiredChargesAreMarkedAndCannotBePaidOrRefunded() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("expiry");
+        String txid = createCharge(auth, 3000L, "Will expire");
+        jdbcTemplate.update("update charges set expires_at = ? where txid = ?",
+                Timestamp.from(Instant.now().minus(Duration.ofMinutes(5))), txid);
+
+        chargeService.expirePendingCharges();
+
+        assertThat(getCharge(auth, txid).get("status").asText()).isEqualTo("EXPIRED");
+
+        ResponseEntity<String> pay = client.postJson("/api/v1/demo/psp/" + txid + "/pay", auth.token(), null, "");
+        assertThat(pay.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(client.json(pay).get("code").asText()).isEqualTo("CHARGE_NOT_PAYABLE");
+
+        ResponseEntity<String> refund = client.postJson("/api/v1/charges/" + txid + "/refund",
+                auth.token(), "refund-exp-" + UUID.randomUUID(), "");
+        assertThat(refund.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(client.json(refund).get("code").asText()).isEqualTo("CHARGE_NOT_REFUNDABLE");
+
+        // A late PSP confirmation is acknowledged but does not resurrect an EXPIRED charge
+        assertThat(sendPspPaymentConfirmed(UUID.randomUUID().toString(), txid, 3000L).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        Thread.sleep(700);
+        assertThat(getCharge(auth, txid).get("status").asText()).isEqualTo("EXPIRED");
+        assertThat(walletBalance(auth)).isZero();
+    }
+
+    @Test
+    void walletReconciliationMatchesLedgerAfterPaymentsRefundAndPayout() {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("recon");
+        JsonNode initial = client.json(client.get("/api/v1/wallet/reconciliation", auth.token()));
+        assertThat(initial.get("consistent").asBoolean()).isTrue();
+        assertThat(initial.get("ledgerEntries").asInt()).isZero();
+
+        String txid1 = createCharge(auth, 5000L, "Charge 1");
+        String txid2 = createCharge(auth, 3000L, "Charge 2");
+        assertThat(sendPspPaymentConfirmed(UUID.randomUUID().toString(), txid1, 5000L).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(sendPspPaymentConfirmed(UUID.randomUUID().toString(), txid2, 3000L).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(walletBalance(auth)).isEqualTo(8000L));
+
+        assertThat(client.postJson("/api/v1/charges/" + txid1 + "/refund", auth.token(),
+                "refund-recon-" + UUID.randomUUID(), "").getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.postJson("/api/v1/wallet/payouts", auth.token(),
+                "payout-recon-" + UUID.randomUUID(), "{\"amountCents\":1000}").getStatusCode())
+                .isEqualTo(HttpStatus.CREATED);
+
+        JsonNode reconciliation = client.json(client.get("/api/v1/wallet/reconciliation", auth.token()));
+        assertThat(reconciliation.get("consistent").asBoolean()).isTrue();
+        assertThat(reconciliation.get("walletBalanceCents").asLong()).isEqualTo(2000L);
+        assertThat(reconciliation.get("ledgerBalanceCents").asLong()).isEqualTo(2000L);
+        assertThat(reconciliation.get("ledgerEntries").asInt()).isEqualTo(4); // 2 credits + 1 refund debit + 1 payout debit
+    }
+
+    @Test
+    void refundFailsWithInsufficientFundsWhenBalanceWasAlreadyWithdrawn() {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("refund-funds");
+        String txid = createCharge(auth, 8000L, "Withdrawn funds");
+        assertThat(sendPspPaymentConfirmed(UUID.randomUUID().toString(), txid, 8000L).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(walletBalance(auth)).isEqualTo(8000L));
+
+        ResponseEntity<String> payout = client.postJson("/api/v1/wallet/payouts", auth.token(),
+                "payout-funds-" + UUID.randomUUID(), "{\"amountCents\":5000}");
+        assertThat(payout.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+
+        ResponseEntity<String> refund = client.postJson("/api/v1/charges/" + txid + "/refund", auth.token(),
+                "refund-funds-" + UUID.randomUUID(), "");
+        assertThat(refund.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(client.json(refund).get("code").asText()).isEqualTo("INSUFFICIENT_FUNDS");
+        assertThat(getCharge(auth, txid).get("status").asText()).isEqualTo("PAID");
+        assertThat(walletBalance(auth)).isEqualTo(3000L);
+        assertThat(client.json(client.get("/api/v1/wallet/reconciliation", auth.token())).get("consistent").asBoolean()).isTrue();
+    }
+
+    @Test
+    void webhookSecretIsEncryptedAtRestAndCanBeRotated() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("rotate");
+        try (LocalWebhookReceiver receiver = new LocalWebhookReceiver(200)) {
+            ResponseEntity<String> created = client.postJson("/api/v1/webhooks/subscriptions", auth.token(), null,
+                    "{\"url\":\"" + receiver.url() + "\",\"events\":[\"charge.paid\"]}");
+            assertThat(created.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+            JsonNode createdJson = client.json(created);
+            UUID subscriptionId = UUID.fromString(createdJson.get("id").asText());
+            String firstSecret = createdJson.get("secret").asText();
+            assertThat(firstSecret).startsWith("whsec_");
+
+            WebhookSubscription stored = webhookSubscriptionRepository.findById(subscriptionId).orElseThrow();
+            assertThat(stored.getSecret()).startsWith(SecretCipher.PREFIX).doesNotContain(firstSecret);
+            assertThat(secretCipher.decrypt(stored.getSecret())).isEqualTo(firstSecret);
+
+            ResponseEntity<String> listed = client.get("/api/v1/webhooks/subscriptions", auth.token());
+            JsonNode listedJson = client.json(listed);
+            assertThat(listedJson).hasSize(1);
+            assertThat(listedJson.get(0).has("secret")).isFalse();
+
+            ResponseEntity<String> rotated = client.postJson("/api/v1/webhooks/subscriptions/" + subscriptionId + "/rotate-secret",
+                    auth.token(), null, "");
+            assertThat(rotated.getStatusCode()).isEqualTo(HttpStatus.OK);
+            String secondSecret = client.json(rotated).get("secret").asText();
+            assertThat(secondSecret).startsWith("whsec_").isNotEqualTo(firstSecret);
+
+            WebhookSubscription reloaded = webhookSubscriptionRepository.findById(subscriptionId).orElseThrow();
+            assertThat(reloaded.getSecret()).startsWith(SecretCipher.PREFIX).doesNotContain(secondSecret);
+            assertThat(secretCipher.decrypt(reloaded.getSecret())).isEqualTo(secondSecret);
+
+            String txid = createCharge(auth, 1500L, "Rotated secret charge");
+            assertThat(client.postJson("/api/v1/demo/psp/" + txid + "/pay", auth.token(), null, "").getStatusCode())
+                    .isEqualTo(HttpStatus.ACCEPTED);
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                    assertThat(receiver.received()).hasSize(1));
+            LocalWebhookReceiver.ReceivedWebhook delivered = receiver.received().getFirst();
+            String signedContent = delivered.headers().get("x-pix-timestamp") + "." + delivered.body();
+            assertThat(HmacUtils.verifySha256Header(secondSecret, signedContent, delivered.headers().get("x-pix-signature"))).isTrue();
+            assertThat(HmacUtils.verifySha256Header(firstSecret, signedContent, delivered.headers().get("x-pix-signature"))).isFalse();
+        }
+    }
+
+    @Test
+    void retentionCleanupRemovesExpiredKeysAndOldProcessedOutboxEvents() {
+        UUID merchantId = UUID.randomUUID();
+        Instant now = Instant.now();
+        idempotencyRecordRepository.save(IdempotencyRecord.create(merchantId, "expired-key-" + merchantId, "hash", 201, "{}",
+                now.minus(Duration.ofDays(2)), now.minus(Duration.ofDays(1))));
+        idempotencyRecordRepository.save(IdempotencyRecord.create(merchantId, "active-key-" + merchantId, "hash", 201, "{}",
+                now, now.plus(Duration.ofDays(1))));
+
+        OutboxEvent oldProcessed = OutboxEvent.create(merchantId, "tx-old", "charge.paid", "{}", now.minus(Duration.ofDays(10)));
+        oldProcessed.markPublished(now.minus(Duration.ofDays(10)));
+        OutboxEvent recentProcessed = OutboxEvent.create(merchantId, "tx-recent", "charge.paid", "{}", now.minus(Duration.ofHours(1)));
+        recentProcessed.markPublished(now.minus(Duration.ofHours(1)));
+        OutboxEvent pendingOld = OutboxEvent.create(merchantId, "tx-pending", "charge.paid", "{}", now.minus(Duration.ofDays(10)));
+        outboxEventRepository.saveAll(List.of(oldProcessed, recentProcessed, pendingOld));
+
+        RetentionScheduler.CleanupResult result = retentionScheduler.runCleanup();
+
+        assertThat(result.expiredIdempotencyKeys()).isGreaterThanOrEqualTo(1);
+        assertThat(result.processedOutboxEvents()).isGreaterThanOrEqualTo(1);
+        assertThat(idempotencyRecordRepository.findByMerchantIdAndIdempotencyKey(merchantId, "expired-key-" + merchantId)).isEmpty();
+        assertThat(idempotencyRecordRepository.findByMerchantIdAndIdempotencyKey(merchantId, "active-key-" + merchantId)).isPresent();
+        assertThat(outboxEventRepository.findById(oldProcessed.getId())).isEmpty();
+        assertThat(outboxEventRepository.findById(recentProcessed.getId())).isPresent();
+        assertThat(outboxEventRepository.findById(pendingOld.getId())).isPresent();
+        outboxEventRepository.deleteById(pendingOld.getId());
+    }
+
+    @Test
+    void sseStreamReceivesChargeUpdatedEventAfterPayment() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("sse");
+        HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        HttpRequest request = HttpRequest.newBuilder(URI.create(client.baseUrl() + "/api/v1/events?access_token=" + auth.token()))
+                .header("Accept", "text/event-stream")
+                .GET()
+                .build();
+        CompletableFuture<HttpResponse<InputStream>> future = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = future.get(5, TimeUnit.SECONDS);
+        assertThat(response.statusCode()).isEqualTo(HttpStatus.OK.value());
+
+        List<String> lines = new CopyOnWriteArrayList<>();
+        Thread reader = Thread.ofVirtual().start(() -> {
+            try (BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = bufferedReader.readLine()) != null) {
+                    lines.add(line);
+                }
+            } catch (Exception ignored) {
+                // stream closed when the test finishes
+            }
+        });
+        try {
+            Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(lines).anyMatch(line -> line.contains("event:connected")));
+
+            String txid = createCharge(auth, 1357L, "SSE charge");
+            assertThat(client.postJson("/api/v1/demo/psp/" + txid + "/pay", auth.token(), null, "").getStatusCode())
+                    .isEqualTo(HttpStatus.ACCEPTED);
+
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(lines).anyMatch(line -> line.contains("event:charge.updated"));
+                assertThat(lines).anyMatch(line -> line.contains(txid) && line.contains("PAID") && line.contains("charge.paid"));
+            });
+        } finally {
+            response.body().close();
+            reader.interrupt();
         }
     }
 }

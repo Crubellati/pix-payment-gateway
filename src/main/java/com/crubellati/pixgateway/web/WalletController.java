@@ -7,6 +7,7 @@ import com.crubellati.pixgateway.service.WalletService;
 import com.crubellati.pixgateway.web.dto.LedgerEntryResponse;
 import com.crubellati.pixgateway.web.dto.PayoutRequest;
 import com.crubellati.pixgateway.web.dto.PayoutResponse;
+import com.crubellati.pixgateway.web.dto.ReconciliationResponse;
 import com.crubellati.pixgateway.web.dto.WalletResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -50,6 +51,12 @@ public class WalletController {
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
         return walletService.listLedger(principal, page, size);
+    }
+
+    @GetMapping("/reconciliation")
+    @Operation(summary = "Conciliação contábil: saldo da carteira x soma assinada dos lançamentos do ledger")
+    public ReconciliationResponse reconciliation(@AuthenticationPrincipal AuthPrincipal principal) {
+        return walletService.reconciliation(principal);
     }
 
     @PostMapping("/payouts")

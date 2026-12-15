@@ -72,6 +72,11 @@ public class WebhookSubscription {
         this.active = false;
     }
 
+    /** Stores the (encrypted) secret value; use SecretCipher to encrypt/decrypt. */
+    public void rotateSecret(String encryptedSecret) {
+        this.secret = encryptedSecret;
+    }
+
     public UUID getId() { return id; }
     public UUID getMerchantId() { return merchantId; }
     public String getUrl() { return url; }

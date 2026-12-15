@@ -9,6 +9,7 @@ import com.crubellati.pixgateway.messaging.MessageBus;
 import com.crubellati.pixgateway.messaging.QueueNames;
 import com.crubellati.pixgateway.repository.WebhookDeliveryRepository;
 import com.crubellati.pixgateway.repository.WebhookSubscriptionRepository;
+import com.crubellati.pixgateway.security.SecretCipher;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -127,7 +128,7 @@ class WebhookDeliveryServiceTest {
     private void rebuildService() {
         service = new WebhookDeliveryService(deliveryRepository, subscriptionRepository, httpClient,
                 new WebhookCircuitBreakers(properties), messageBus, objectMapper, transactionTemplate,
-                properties, clock, new SimpleMeterRegistry());
+                properties, new SecretCipher(properties), clock, new SimpleMeterRegistry());
     }
 
     private WebhookDelivery newDelivery(String url, int maxAttempts) {

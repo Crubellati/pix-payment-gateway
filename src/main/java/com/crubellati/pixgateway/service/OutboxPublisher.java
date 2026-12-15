@@ -9,13 +9,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.time.Clock;
 import java.util.List;
 
 /**
- * Transactional outbox relay: polls pending outbox rows and publishes them to the
- * "webhook.fanout" queue. Delivery to the broker is at-least-once; consumers are idempotent.
+ * Transactional outbox relay: claims a batch of pending outbox rows with
+ * SELECT ... FOR UPDATE SKIP LOCKED (safe for multiple gateway instances), publishes them to
+ * the "webhook.fanout" queue and marks them as processed in the same transaction.
+ * Delivery to the broker is at-least-once; consumers are idempotent.
  */
 @Component
 public class OutboxPublisher {
@@ -24,49 +26,44 @@ public class OutboxPublisher {
 
     private final OutboxEventRepository outboxEventRepository;
     private final MessageBus messageBus;
+    private final TransactionTemplate transactionTemplate;
     private final AppProperties properties;
-    private final Clock clock;
+    private final java.time.Clock clock;
 
-    public OutboxPublisher(OutboxEventRepository outboxEventRepository, MessageBus messageBus,
-                           AppProperties properties, Clock clock) {
+    public OutboxPublisher(OutboxEventRepository outboxEventRepository,
+                           MessageBus messageBus,
+                           TransactionTemplate transactionTemplate,
+                           AppProperties properties,
+                           java.time.Clock clock) {
         this.outboxEventRepository = outboxEventRepository;
         this.messageBus = messageBus;
+        this.transactionTemplate = transactionTemplate;
         this.properties = properties;
         this.clock = clock;
     }
 
     @Scheduled(fixedDelayString = "${app.outbox.poll-interval-ms:500}")
     public void publishPendingEvents() {
-        List<OutboxEvent> pending;
         try {
-            pending = outboxEventRepository.findByProcessedAtIsNullOrderByCreatedAtAsc();
+            Integer published = transactionTemplate.execute(status -> publishBatch());
+            if (published != null && published > 0) {
+                log.debug("Outbox: {} event(s) published", published);
+            }
         } catch (Exception e) {
-            log.warn("Outbox poll failed (database unavailable?): {}", e.getMessage());
-            return;
+            // A failed cycle rolls back the batch; rows stay pending and are retried on the next poll.
+            log.error("Outbox publishing cycle failed (will retry): {}", e.getMessage());
         }
+    }
+
+    private Integer publishBatch() {
+        List<OutboxEvent> pending = outboxEventRepository.findPendingForUpdate(properties.getOutbox().getBatchSize());
         int published = 0;
         for (OutboxEvent event : pending) {
-            if (published >= properties.getOutbox().getBatchSize()) {
-                break;
-            }
-            try {
-                messageBus.publish(QueueNames.WEBHOOK_FANOUT, event.getId().toString());
-                event.markPublished(clock.instant());
-                outboxEventRepository.save(event);
-                published++;
-            } catch (Exception e) {
-                log.error("Failed to publish outbox event {} (will retry): {}", event.getId(), e.getMessage());
-                try {
-                    event.registerFailedAttempt();
-                    outboxEventRepository.save(event);
-                } catch (Exception ignored) {
-                    // database unavailable; the visibility timeout/next poll will pick it up again
-                }
-                break;
-            }
+            messageBus.publish(QueueNames.WEBHOOK_FANOUT, event.getId().toString());
+            event.markPublished(clock.instant());
+            outboxEventRepository.save(event);
+            published++;
         }
-        if (published > 0) {
-            log.debug("Outbox: {} event(s) published", published);
-        }
+        return published;
     }
 }

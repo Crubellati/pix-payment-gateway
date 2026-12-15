@@ -147,6 +147,11 @@ class PixGatewayContainersIT {
             Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
                     assertThat(receiver.received()).hasSize(2));
             assertThat(receiver.received().get(1).headers().get("x-pix-event")).isEqualTo("charge.refunded");
+
+            JsonNode reconciliation = client.json(client.get("/api/v1/wallet/reconciliation", auth.token()));
+            assertThat(reconciliation.get("consistent").asBoolean()).isTrue();
+            assertThat(reconciliation.get("walletBalanceCents").asLong()).isZero();
+            assertThat(reconciliation.get("ledgerBalanceCents").asLong()).isZero();
         }
     }
 }

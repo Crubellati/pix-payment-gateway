@@ -11,6 +11,7 @@ import com.crubellati.pixgateway.messaging.QueueNames;
 import com.crubellati.pixgateway.repository.WebhookDeliveryRepository;
 import com.crubellati.pixgateway.repository.WebhookSubscriptionRepository;
 import com.crubellati.pixgateway.security.AuthPrincipal;
+import com.crubellati.pixgateway.security.SecretCipher;
 import com.crubellati.pixgateway.web.dto.CreateSubscriptionRequest;
 import com.crubellati.pixgateway.web.dto.DeliveryResponse;
 import com.crubellati.pixgateway.web.dto.SubscriptionResponse;
@@ -35,22 +36,26 @@ import java.util.UUID;
 public class WebhookService {
 
     private static final Set<String> SUPPORTED_EVENTS = Set.of("charge.paid", "charge.refunded");
+    private static final int SECRET_RANDOM_BYTES = 16;
 
     private final WebhookSubscriptionRepository subscriptionRepository;
     private final WebhookDeliveryRepository deliveryRepository;
     private final TransactionTemplate transactionTemplate;
     private final MessageBus messageBus;
+    private final SecretCipher secretCipher;
     private final Clock clock;
 
     public WebhookService(WebhookSubscriptionRepository subscriptionRepository,
                           WebhookDeliveryRepository deliveryRepository,
                           TransactionTemplate transactionTemplate,
                           MessageBus messageBus,
+                          SecretCipher secretCipher,
                           Clock clock) {
         this.subscriptionRepository = subscriptionRepository;
         this.deliveryRepository = deliveryRepository;
         this.transactionTemplate = transactionTemplate;
         this.messageBus = messageBus;
+        this.secretCipher = secretCipher;
         this.clock = clock;
     }
 
@@ -58,19 +63,34 @@ public class WebhookService {
     public SubscriptionResponse createSubscription(AuthPrincipal principal, CreateSubscriptionRequest request) {
         String normalizedUrl = validateUrl(request.url());
         String events = normalizeEvents(request.events());
-        String secret = "whsec_" + HmacUtils.randomHex(24);
+        String plaintextSecret = generateSecret();
         WebhookSubscription subscription = WebhookSubscription.create(
-                principal.merchantId(), normalizedUrl, secret, events, clock.instant());
+                principal.merchantId(), normalizedUrl, secretCipher.encrypt(plaintextSecret), events, clock.instant());
         subscriptionRepository.save(subscription);
-        return SubscriptionResponse.from(subscription, true);
+        // The plaintext secret is disclosed only in this response; only its AES-GCM ciphertext is persisted.
+        return SubscriptionResponse.from(subscription, plaintextSecret);
     }
 
     @Transactional(readOnly = true)
     public List<SubscriptionResponse> listSubscriptions(AuthPrincipal principal) {
         return subscriptionRepository.findByMerchantIdOrderByCreatedAtDesc(principal.merchantId())
                 .stream()
-                .map(subscription -> SubscriptionResponse.from(subscription, false))
+                .map(subscription -> SubscriptionResponse.from(subscription, null))
                 .toList();
+    }
+
+    @Transactional
+    public SubscriptionResponse rotateSecret(AuthPrincipal principal, UUID subscriptionId) {
+        WebhookSubscription subscription = subscriptionRepository
+                .findByIdAndMerchantId(subscriptionId, principal.merchantId())
+                .orElseThrow(() -> ApiException.notFound("WEBHOOK_SUBSCRIPTION_NOT_FOUND", "Subscription not found"));
+        if (!subscription.isActive()) {
+            throw ApiException.conflict("WEBHOOK_SUBSCRIPTION_INACTIVE", "Cannot rotate the secret of an inactive subscription");
+        }
+        String plaintextSecret = generateSecret();
+        subscription.rotateSecret(secretCipher.encrypt(plaintextSecret));
+        subscriptionRepository.save(subscription);
+        return SubscriptionResponse.from(subscription, plaintextSecret);
     }
 
     @Transactional
@@ -117,6 +137,10 @@ public class WebhookService {
             messageBus.publish(QueueNames.WEBHOOK_DELIVERIES, deliveryId.toString());
         }
         return response;
+    }
+
+    private static String generateSecret() {
+        return "whsec_" + HmacUtils.randomHex(SECRET_RANDOM_BYTES);
     }
 
     private static String validateUrl(String rawUrl) {

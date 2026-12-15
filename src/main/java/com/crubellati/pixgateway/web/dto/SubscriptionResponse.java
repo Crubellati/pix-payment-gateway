@@ -15,13 +15,16 @@ public record SubscriptionResponse(
         @JsonInclude(JsonInclude.Include.NON_NULL) String secret,
         Instant createdAt
 ) {
-    public static SubscriptionResponse from(WebhookSubscription subscription, boolean includeSecret) {
+    /**
+     * @param plaintextSecretForThisResponse plaintext secret to disclose once (creation / rotation), or null to hide it
+     */
+    public static SubscriptionResponse from(WebhookSubscription subscription, String plaintextSecretForThisResponse) {
         return new SubscriptionResponse(
                 subscription.getId(),
                 subscription.getUrl(),
                 subscription.eventList(),
                 subscription.isActive(),
-                includeSecret ? subscription.getSecret() : null,
+                plaintextSecretForThisResponse,
                 subscription.getCreatedAt());
     }
 }

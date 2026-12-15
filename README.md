@@ -1,6 +1,7 @@
 # Pix Payment Gateway
 
 [![CI](https://github.com/Crubellati/pix-payment-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Crubellati/pix-payment-gateway/actions/workflows/ci.yml)
+[![Docker Image](https://github.com/Crubellati/pix-payment-gateway/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Crubellati/pix-payment-gateway/actions/workflows/docker-publish.yml)
 ![Java](https://img.shields.io/badge/Java-21-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.3.5-6DB33F)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-316192)
@@ -12,6 +13,8 @@
 Motor de transações Pix com **processamento assíncrono de webhooks**, **idempotência em duas camadas**, **transactional outbox**, **retentativas com backoff exponencial**, **Dead Letter Queue**, **Circuit Breaker**, **assinatura HMAC**, **JWT**, **rate limiting distribuído** e **dashboard em tempo real via SSE**.
 
 > Projeto de portfólio focado em arquitetura, resiliência, concorrência e segurança — longe de um CRUD básico.
+
+> **EN summary:** A production-grade Pix payment gateway portfolio project built with Java 21, Spring Boot 3, PostgreSQL, Redis and RabbitMQ. It showcases idempotency (Redis + database), optimistic locking, transactional outbox (`FOR UPDATE SKIP LOCKED`), HMAC-signed webhooks, exponential-backoff retries, Dead Letter Queue with replay, per-subscriber Circuit Breaker, JWT authentication, distributed rate limiting, AES-256-GCM encryption of webhook secrets at rest, accounting reconciliation, data retention, real-time SSE dashboard, OpenAPI, Testcontainers and CI/CD that publishes the Docker image to GHCR.
 
 ---
 
@@ -61,11 +64,13 @@ flowchart LR
         IDEM["IdempotencyService<br/>lock + cache + tabela idempotency_keys"]
         PSP["PSP Webhook Receiver<br/>HMAC + timestamp"]
         PROC["PspWebhookProcessor<br/>settle transacional"]
-        OUTBOX["OutboxPublisher<br/>(@Scheduled)"]
+        OUTBOX["OutboxPublisher<br/>FOR UPDATE SKIP LOCKED"]
         FANOUT["WebhookFanoutService<br/>+ SSE broadcast"]
         DELIV["WebhookDeliveryService<br/>CircuitBreaker + backoff"]
         RETRY["Retry/Delivery Scheduler<br/>PENDING/FAILED vencidos"]
         DLQH["DLQ Handler"]
+        RETENTION["RetentionScheduler<br/>idempotency + outbox cleanup"]
+        CIPHER["SecretCipher<br/>AES-256-GCM"]
     end
 
     subgraph Infra["Infraestrutura"]
@@ -90,6 +95,8 @@ flowchart LR
     RETRY --> PG
     RETRY --> MQ
     MQ --> DLQH
+    RETENTION --> PG
+    DELIV -.->|"decifra secret"| CIPHER
     FANOUT -. SSE .-> API
 ```
 
@@ -154,16 +161,22 @@ stateDiagram-v2
 | **Concorrência / saldo nunca negativo** | `@Version` (optimistic locking JPA) em `Wallet`, `Charge` e `WebhookDelivery` + `OptimisticRetry` (re-executa a transação em conflito, relendo o estado) + `CHECK (balance_cents >= 0)` no banco. | `Wallet`, `Charge`, `WebhookDelivery`, `OptimisticRetry`, `WalletService.payout`, `ChargeService.refund` | `PixGatewayFlowIntegrationTest.concurrentPayoutsNeverProduceNegativeBalance` (4 threads, saldo 100,00, 4 saques de 100,00 → exatamente 1 `201` e 3 `422`; saldo final `0`) |
 | **Processamento assíncrono do PSP** | Receptor responde `202` e publica na fila; consumidor liquida em transação atômica com `psp_webhook_events` (PK = `event_id`) garantindo idempotência no nível do banco mesmo para eventos duplicados/concorrentes. | `PspWebhookService`, `PspWebhookProcessor` | `pspWebhookSettlementNotifiesSignedWebhookAndSupportsRefund`, `invalidPspWebhookRequestsAreRejected` |
 | **Transactional Outbox** | Evento `charge.paid`/`charge.refunded` é gravado na mesma transação que altera cobrança/carteira; `OutboxPublisher` relata para a fila; fan-out é idempotente via unique `(event_id, subscription_id)`; entrega é pelo menos uma vez (*at-least-once*). | `OutboxEvent`, `OutboxEvents`, `OutboxPublisher`, `WebhookFanoutService` | `WebhookFanoutServiceTest` (Mockito), `pspWebhookSettlementNotifiesSignedWebhookAndSupportsRefund` |
+| **Outbox seguro para múltiplas instâncias** | `OutboxPublisher` reivindica lotes com `SELECT ... FOR UPDATE SKIP LOCKED` (PostgreSQL e H2), publica e marca como processado na mesma transação; instâncias concorrentes não reivindicam as mesmas linhas e um ciclo que falha sofre rollback e é repetido no próximo poll. | `OutboxPublisher`, `OutboxEventRepository.findPendingForUpdate` | Fluxo completo nos testes de integração + `PixGatewayContainersIT` (PostgreSQL real) |
 | **Resiliência de webhooks** | **Resilience4j CircuitBreaker por URL de assinante** (janela deslizante, HALF_OPEN automático) + retentativas com backoff exponencial configurável + scheduler que reprocessa `FAILED` vencidos e `PENDING` órfãos (visibility timeout) + **DLQ** (`webhook.dlq`) + endpoint de **replay**. | `WebhookCircuitBreakers`, `WebhookDeliveryService`, `WebhookRetryScheduler`, `WebhookService.replayDelivery` | `WebhookDeliveryServiceTest` (Mockito: backoff, DLQ, circuito abre e falha rápido), `CircuitBreakerIntegrationTest` (subscriber 503: 2 chamadas HTTP e 3 falhas rápidas), `failingWebhookRetriesAndDeadLettersThenReplayDelivers` |
 | **Segurança — JWT** | Autenticação stateless com JWT HS256 (JJWT), senhas com BCrypt, filtro `OncePerRequestFilter`, isolamento por merchant (um merchant não enxerga cobrança do outro), `401`/`403` em JSON. | `AuthenticatedMerchant`, `JwtAuthenticationFilter`, `SecurityConfig`, `AuthService` | `PixGatewayFlowIntegrationTest` (401 sem token, 404 cross-merchant), `RateLimitIntegrationTest` |
-| **Segurança — HMAC nos webhooks** | Webhooks de entrada (PSP) e de saída (merchant) assinados com **HMAC-SHA256** sobre `timestamp + "." + corpo`, comparação em tempo constante (`MessageDigest.isEqual`) e tolerância de 5 min contra replay. Secret do webhook do merchant é exibido apenas na criação. | `HmacUtils`, `PspWebhookService`, `WebhookDeliveryService` | `HmacUtilsTest`, `invalidPspWebhookRequestsAreRejected` (assinatura errada, timestamp expirado), verificação de assinatura no teste de fluxo completo |
+| **Segurança — HMAC nos webhooks** | Webhooks de entrada (PSP) e de saída (merchant) assinados com **HMAC-SHA256** sobre `timestamp + "." + corpo`, comparação em tempo constante (`MessageDigest.isEqual`) e tolerância de 5 min contra replay. Secret do webhook do merchant é exibido apenas na criação/rotação. | `HmacUtils`, `PspWebhookService`, `WebhookDeliveryService` | `HmacUtilsTest`, `invalidPspWebhookRequestsAreRejected` (assinatura errada, timestamp expirado), verificação de assinatura no teste de fluxo completo |
+| **Segredos cifrados em repouso + rotação** | O secret HMAC do merchant é cifrado com **AES-256-GCM** (IV aleatório por operação, chave derivada de `WEBHOOK_SECRET_ENCRYPTION_KEY`) e persistido como `enc:v1:<base64>`; nunca é retornado em listagens. `POST /webhooks/subscriptions/{id}/rotate-secret` gera novo secret (retornado uma única vez) e invalida o anterior nas próximas entregas. Valores legados sem prefixo continuam funcionando. | `SecretCipher`, `WebhookService`, `WebhookDeliveryService`, `WebhookSubscription` | `SecretCipherTest` (round-trip, IV aleatório, tamper, chave curta), `webhookSecretIsEncryptedAtRestAndCanBeRotated` (verifica ciphertext no banco e assinatura com o novo secret) |
+| **Conciliação contábil** | `GET /wallet/reconciliation` compara o saldo da carteira com a soma assinada de todos os lançamentos do ledger (`credit - debit`) e retorna `consistent`. Cobre também o caso de reembolso recusado por `INSUFFICIENT_FUNDS` quando o merchant já sacou o dinheiro. | `WalletService.reconciliation`, `LedgerEntryRepository`, `ReconciliationResponse` | `walletReconciliationMatchesLedgerAfterPaymentsRefundAndPayout`, `refundFailsWithInsufficientFundsWhenBalanceWasAlreadyWithdrawn` |
+| **Retenção de dados** | Job agendado (`RetentionScheduler`) remove chaves de idempotência expiradas e eventos da outbox já processados além da janela configurável (padrão 7 dias), mantendo as tabelas limitadas em produção. | `RetentionScheduler`, `IdempotencyRecordRepository.deleteExpired`, `OutboxEventRepository.deleteProcessedBefore` | `retentionCleanupRemovesExpiredKeysAndOldProcessedOutboxEvents` |
+| **Ciclo de vida da cobrança** | Expiração automática agendada (`PENDING → EXPIRED`); cobrança expirada não pode ser paga (PSP simulado → `409`) nem reembolsada (`409`); confirmação tardia do PSP é reconhecida mas não ressuscita a cobrança nem credita a carteira. Isolamento por merchant: um merchant não enxerga nem reembolsa cobrança de outro (`404`). | `ChargeService.expirePendingCharges`, `Charge`, `assertCanAccess` | `expiredChargesAreMarkedAndCannotBePaidOrRefunded`, `merchantsCannotSeeOrRefundChargesFromOtherMerchants`, `concurrentRequestsWithSameIdempotencyKeyCreateOnlyOneCharge` |
 | **Rate limiting** | Filtro por merchant autenticado (e por IP em `/api/v1/auth/**`) com janela fixa: **Lua script atômico no Redis** (distribuído) ou implementação in-memory no perfil local. Responde `429` com `Retry-After`, `X-RateLimit-Limit` e `X-RateLimit-Remaining`. | `RateLimitFilter`, `RedisRateLimiter`, `InMemoryRateLimiter` | `RateLimitIntegrationTest` (3 permitidas, 4ª → 429; outro merchant tem bucket próprio) |
 | **Pix BR Code real** | Geração do payload EMV TLV (`br.gov.bcb.pix`, moeda 986, país BR, txid, CRC16-CCITT-FALSE). | `PixPayloadBuilder` | `PixPayloadBuilderTest` (vetor CRC `123456789` → `29B1`, campos e CRC do payload) |
 | **Alta concorrência** | **Java 21 Virtual Threads** (`spring.threads.virtual.enabled=true`) para HTTP, executor do bus local e scheduler. | `application.properties`, `LocalMessageBus`, `JdkWebhookHttpClient` | — |
-| **Tempo real** | SSE em `/api/v1/events` (aceita JWT via `Authorization` ou `?access_token=` para `EventSource`), emitido no fan-out de cada evento. | `ChargeEventBroadcaster`, `EventController`, `WebhookFanoutService` | Validado manualmente com o dashboard (stream `connected` + `charge.updated`) |
+| **Tempo real** | SSE em `/api/v1/events` (aceita JWT via `Authorization` ou `?access_token=` para `EventSource`), emitido no fan-out de cada evento. | `ChargeEventBroadcaster`, `EventController`, `WebhookFanoutService` | `sseStreamReceivesChargeUpdatedEventAfterPayment` (cliente HTTP real consumindo `event:connected` e `event:charge.updated` com o txid pago) |
 | **Observabilidade** | Spring Boot Actuator (health, info, metrics, prometheus), contadores Micrometer `pix.webhook.deliveries{outcome=...}`, logs estruturados por etapa. | `pom.xml`, `WebhookDeliveryService`, `application.properties` | `/actuator/prometheus` |
 | **Documentação viva** | OpenAPI 3 + Swagger UI com bearer auth. | `CoreConfig`, anotações nos controllers | `/swagger-ui.html` |
-| **Frontend bônus** | Dashboard administrativo single-file (sem build) com login demo, criação de cobrança, Pix copia e cola, simulação de pagamento PSP, saque, extrato, cobranças, entregas de webhook com replay e feed SSE em tempo real. | `src/main/resources/static/index.html` | Validado em execução local |
+| **Frontend bônus** | Dashboard administrativo single-file (sem build) com login demo, criação de cobrança, Pix copia e cola, botão "testar idempotência" (reenvia a mesma requisição), simulação de pagamento PSP, saque, extrato, indicador de conciliação contábil, cobranças, entregas de webhook com replay, assinaturas de webhook com criação/rotação de secret e feed SSE em tempo real. | `src/main/resources/static/index.html` | Validado em execução local (smoke HTTP + SSE) |
+| **Qualidade, cobertura e CI/CD** | 39 testes unitários/integração (`mvn test`) + IT com Testcontainers; cobertura JaCoCo (~84% das linhas, relatório publicado como artifact do CI); GitHub Actions roda build + testes + IT (PostgreSQL/Redis/RabbitMQ) e publica a imagem Docker multi-stage no **GHCR** (`ghcr.io/crubellati/pix-payment-gateway`); script de carga **k6** incluído. | `.github/workflows/ci.yml`, `.github/workflows/docker-publish.yml`, `Dockerfile`, `pom.xml` (JaCoCo), `load-tests/pix-flow.js` | Pipelines verdes no GitHub Actions |
 
 ---
 
@@ -216,6 +229,19 @@ mvn spring-boot:run
 
 Sobe em `http://localhost:8080` com as mesmas credenciais demo. O profile default troca Redis/RabbitMQ/PostgreSQL pelas implementações em memória — a lógica de negócio, outbox, circuit breaker, retries, DLQ, idempotência e segurança é exatamente a mesma.
 
+### Opção 3 — Imagem Docker publicada no GHCR
+
+Cada push na `main` constrói e publica a imagem via GitHub Actions (`docker-publish.yml`):
+
+```bash
+docker pull ghcr.io/crubellati/pix-payment-gateway:main
+docker run --rm -p 8080:8080 -e SPRING_PROFILES_ACTIVE=docker \
+  -e DB_HOST=host.docker.internal -e REDIS_HOST=host.docker.internal -e RABBITMQ_HOST=host.docker.internal \
+  ghcr.io/crubellati/pix-payment-gateway:main
+```
+
+(ou use o `docker-compose.yml` do repositório, que já sobe PostgreSQL, Redis, RabbitMQ e a aplicação integrados).
+
 ### Variáveis de ambiente principais
 
 | Variável | Default | Descrição |
@@ -223,6 +249,7 @@ Sobe em `http://localhost:8080` com as mesmas credenciais demo. O profile defaul
 | `SPRING_PROFILES_ACTIVE` | (vazio) | `docker` ativa PostgreSQL + Redis + RabbitMQ |
 | `JWT_SECRET` | segredo de dev | **Obrigatório trocar em produção** (mínimo 32 bytes) |
 | `PSP_WEBHOOK_SECRET` | segredo de dev | Secret HMAC compartilhado com o PSP |
+| `WEBHOOK_SECRET_ENCRYPTION_KEY` | segredo de dev | Chave (mínimo 16 caracteres) usada para derivar a chave AES-256-GCM que cifra os secrets de webhook no banco |
 | `DB_HOST` / `DB_PORT` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `postgres` / `5432` / `pixgateway` / `pix` / `pix` | Conexão PostgreSQL (profile `docker`) |
 | `REDIS_HOST` / `REDIS_PORT` | `redis` / `6379` | Redis (profile `docker`) |
 | `RABBITMQ_HOST` / `RABBITMQ_PORT` / `RABBITMQ_USER` / `RABBITMQ_PASSWORD` | `rabbitmq` / `5672` / `pix` / `pix` | RabbitMQ (profile `docker`) |
@@ -275,6 +302,19 @@ curl -s -X POST "http://localhost:8080/api/v1/charges/$TXID/refund" \
 curl -s -X POST http://localhost:8080/api/v1/wallet/payouts \
   -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: payout-$(uuidgen)" \
   -H 'Content-Type: application/json' -d '{"amountCents":5000}' | jq
+
+# 8. Conciliação contábil: saldo da carteira x soma assinada do ledger
+curl -s http://localhost:8080/api/v1/wallet/reconciliation -H "Authorization: Bearer $TOKEN" | jq
+# -> {"walletBalanceCents":...,"ledgerBalanceCents":...,"consistent":true,"ledgerEntries":...}
+
+# 9. Gerenciar assinaturas de webhook: criar (retorna o secret uma única vez) e rotacionar
+SUB=$(curl -s -X POST http://localhost:8080/api/v1/webhooks/subscriptions \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"url":"https://meu-sistema.com/webhooks/pix","events":["charge.paid","charge.refunded"]}')
+echo "$SUB" | jq '{id, url, secret}'        # secret em texto puro só aqui (no banco fica cifrado com AES-256-GCM)
+SUB_ID=$(echo "$SUB" | jq -r .id)
+curl -s -X POST "http://localhost:8080/api/v1/webhooks/subscriptions/$SUB_ID/rotate-secret" \
+  -H "Authorization: Bearer $TOKEN" | jq '.secret'   # novo secret; o anterior deixa de assinar novas entregas
 ```
 
 Simulando o PSP manualmente (útil para testar rejeição de assinatura):
@@ -371,10 +411,12 @@ Documentação interativa: `/swagger-ui.html` · OpenAPI JSON: `/v3/api-docs`.
 | `POST` | `/api/v1/charges/{txid}/refund` | JWT + `Idempotency-Key` | Reembolsa cobrança `PAID` |
 | `GET` | `/api/v1/wallet` | JWT | Saldo da carteira |
 | `GET` | `/api/v1/wallet/ledger?page=&size=` | JWT | Extrato (lançamentos contábeis) |
+| `GET` | `/api/v1/wallet/reconciliation` | JWT | Conciliação contábil: saldo da carteira × soma assinada do ledger (`consistent`) |
 | `POST` | `/api/v1/wallet/payouts` | JWT + `Idempotency-Key` | Saque Pix simulado (optimistic locking) |
-| `POST` | `/api/v1/webhooks/subscriptions` | JWT | Cria assinatura de webhook (retorna secret **uma vez**) |
+| `POST` | `/api/v1/webhooks/subscriptions` | JWT | Cria assinatura de webhook (retorna secret em texto puro **uma vez**; no banco fica cifrado) |
 | `GET` | `/api/v1/webhooks/subscriptions` | JWT | Lista assinaturas (sem secret) |
 | `DELETE` | `/api/v1/webhooks/subscriptions/{id}` | JWT | Desativa assinatura |
+| `POST` | `/api/v1/webhooks/subscriptions/{id}/rotate-secret` | JWT | Gera novo secret HMAC (retornado uma única vez) |
 | `GET` | `/api/v1/webhooks/deliveries?status=&page=&size=` | JWT | Lista entregas (`PENDING`/`FAILED`/`DELIVERED`/`DEAD_LETTER`) |
 | `POST` | `/api/v1/webhooks/deliveries/{id}/replay` | JWT | Reenfileira uma entrega (inclusive `DEAD_LETTER`) |
 | `POST` | `/api/v1/psp/webhooks` | HMAC | Recebe webhook do PSP e enfileira (`202`) |
@@ -401,23 +443,36 @@ Formato de erro padronizado:
 ## Testes
 
 ```bash
-mvn test       # 27 testes: unitários (JUnit 5 + Mockito) e integração (Spring Boot + H2 + HTTP real)
-mvn verify     # inclui o IT com Testcontainers (PostgreSQL + Redis + RabbitMQ) quando há Docker
+mvn test       # 39 testes: unitários (JUnit 5 + Mockito) e integração (Spring Boot + H2 + HTTP real + SSE)
+mvn verify     # inclui o IT com Testcontainers (PostgreSQL + Redis + RabbitMQ) quando há Docker + relatório JaCoCo
 ```
 
-Sem Docker, o `PixGatewayContainersIT` é **automaticamente ignorado** (`@Testcontainers(disabledWithoutDocker = true)`). No GitHub Actions (ubuntu-latest, Docker disponível) o `mvn verify` executa tudo, incluindo o fluxo completo com a infraestrutura real.
+Sem Docker, o `PixGatewayContainersIT` é **automaticamente ignorado** (`@Testcontainers(disabledWithoutDocker = true)`). No GitHub Actions (ubuntu-latest, Docker disponível) o `mvn verify` executa tudo, incluindo o fluxo completo com a infraestrutura real; o relatório de cobertura JaCoCo (≈84% das linhas no build local) é publicado como artifact do workflow.
 
 | Classe de teste | Tipo | O que cobre |
 |---|---|---|
 | `PixPayloadBuilderTest` | unitário | CRC16-CCITT (vetor conhecido), campos EMV, fallbacks e sanitização |
 | `HmacUtilsTest` | unitário | Vetor HMAC-SHA256, SHA-256, verificação de header `sha256=` em tempo constante |
+| `SecretCipherTest` | unitário | AES-256-GCM: round-trip, IV aleatório (cifras diferentes para o mesmo texto), detecção de adulteração, passagem de plaintext legado, chave curta rejeitada |
 | `WalletTest` / `ChargeTest` | unitário | Regras de domínio: crédito, débito, saldo insuficiente, máquina de estados |
 | `WebhookFanoutServiceTest` | unitário (Mockito) | Fan-out por assinatura ativa, filtro por tipo de evento, deduplicação, broadcast SSE |
 | `WebhookDeliveryServiceTest` | unitário (Mockito) | Assinatura HMAC de saída, backoff exponencial (5s → 10s), DLQ na última tentativa, Circuit Breaker abrindo e falhando rápido sem chamar o assinante |
-| `PixGatewayFlowIntegrationTest` | integração | Idempotência (replay, 422, 400, 401), fluxo PSP → PAID → carteira → webhook assinado, eventos duplicados/concorrentes ignorados, valor divergente, reembolso idempotente, **corrida de 4 saques concorrentes sem saldo negativo**, retries → `DEAD_LETTER` → replay, rejeição de assinatura/timestamp |
+| `PixGatewayFlowIntegrationTest` | integração (13 cenários) | Idempotência (replay, 422, 400, 401) e **corrida de 2 requisições concorrentes com a mesma chave**; fluxo PSP → PAID → carteira → webhook assinado; eventos duplicados/concorrentes ignorados; valor divergente; reembolso idempotente; **corrida de 4 saques concorrentes sem saldo negativo**; reembolso recusado após saque (`INSUFFICIENT_FUNDS`); retries → `DEAD_LETTER` → replay; assinatura/timestamp inválidos; **expição de cobrança**; **isolamento entre merchants**; **conciliação carteira × ledger**; **secret de webhook cifrado em repouso + rotação**; **retenção/cleanup**; **stream SSE real** recebendo `charge.updated` |
 | `CircuitBreakerIntegrationTest` | integração | Assinante respondendo 503: circuito abre com 2 chamadas e as 3 tentativas seguintes falham rápido, sem HTTP |
 | `RateLimitIntegrationTest` | integração | Limite por merchant, headers `X-RateLimit-*`, `429` + `Retry-After`, buckets isolados |
-| `PixGatewayContainersIT` | integração (Testcontainers) | Fluxo completo com **PostgreSQL + Redis + RabbitMQ reais** (Flyway, idempotência no Redis, filas/DLQ no RabbitMQ) |
+| `PixGatewayContainersIT` | integração (Testcontainers) | Fluxo completo com **PostgreSQL + Redis + RabbitMQ reais** (Flyway, outbox `SKIP LOCKED`, idempotência no Redis, filas/DLQ no RabbitMQ, secret cifrado, webhook assinado e conciliação) |
+
+### Testes de carga (k6)
+
+O script [`load-tests/pix-flow.js`](load-tests/pix-flow.js) exercita o fluxo completo (criação idempotente com replay a cada 4 iterações, confirmação PSP assíncrona e leitura da cobrança) com 50 VUs em rampa, usando um pool de 60 merchants para não esbarrar no rate limit por merchant:
+
+```bash
+# com o gateway rodando (ex.: docker compose up -d)
+k6 run load-tests/pix-flow.js
+# ou: BASE_URL=http://localhost:8080 k6 run load-tests/pix-flow.js
+```
+
+Thresholds: `http_req_failed < 1%`, `p95 < 1s`, `p99 < 2s`, `checks > 99%`.
 
 ---
 
@@ -430,6 +485,7 @@ spring.threads.virtual.enabled=true      # Virtual Threads (Java 21)
 app.messaging.mode=local                 # local | rabbit          (docker = rabbit)
 app.redis.enabled=false                  # true no profile docker
 
+app.security.webhook-secret-key=...      # passphrase (>=16 chars) -> chave AES-256-GCM dos secrets de webhook
 app.jwt.secret=...                       # HS256, mínimo 32 bytes
 app.jwt.expiration=1h
 app.psp.webhook-secret=...               # HMAC dos webhooks do PSP
@@ -450,6 +506,10 @@ app.webhooks.retry-max-delay=10m
 app.webhooks.visibility-timeout=60s      # claim de entrega (recuperação de worker morto)
 app.webhooks.circuit-breaker.failure-rate-threshold=50
 app.webhooks.circuit-breaker.wait-duration-in-open-state=30s
+
+app.retention.enabled=true               # limpeza agendada de idempotency keys expiradas + outbox processada
+app.retention.interval-ms=3600000
+app.retention.processed-outbox-retention=7d
 
 app.demo.enabled=true                    # seed + endpoints /api/v1/demo/**
 ```
@@ -473,14 +533,14 @@ src/main/java/com/crubellati/pixgateway/
 │                      WebhookSubscription, WebhookDelivery, IdempotencyRecord, PspWebhookEvent
 ├── messaging/         MessageBus, LocalMessageBus, RabbitMessageBus, RabbitConfig,
 │                      RabbitQueueListeners, LocalMessagingConfig, PixQueueHandlers, QueueNames
-├── repository/        Spring Data JPA repositories
+├── repository/        Spring Data JPA repositories (inclui outbox FOR UPDATE SKIP LOCKED e cleanup)
 ├── security/          AuthenticatedMerchant (JWT), JwtAuthenticationFilter, RateLimitFilter,
-│                      RateLimiter (+ Redis / in-memory), AuthPrincipal
+│                      RateLimiter (+ Redis / in-memory), SecretCipher (AES-256-GCM), AuthPrincipal
 ├── service/           AuthService, ChargeService, WalletService, IdempotencyService,
 │                      PixPayloadBuilder, PspWebhookService, PspWebhookProcessor,
 │                      OutboxPublisher, OutboxEvents, WebhookFanoutService, WebhookService,
 │                      WebhookDeliveryService, WebhookRetryScheduler, WebhookCircuitBreakers,
-│                      JdkWebhookHttpClient, ChargeEventBroadcaster, DemoWebhookSink
+│                      JdkWebhookHttpClient, ChargeEventBroadcaster, DemoWebhookSink, RetentionScheduler
 ├── store/             IdempotencyStore (+ Redis / in-memory)
 └── web/               Controllers REST + DTOs + ApiExceptionHandler
 src/main/resources/
@@ -488,7 +548,8 @@ src/main/resources/
 ├── db/migration/V1__init_schema.sql      (Flyway)
 └── static/index.html                     (dashboard)
 src/test/java/...                         testes unitários, integração e Testcontainers
-Dockerfile · docker-compose.yml · .github/workflows/ci.yml · LICENSE
+load-tests/pix-flow.js                    teste de carga k6
+Dockerfile · docker-compose.yml · .github/workflows/{ci,docker-publish}.yml · LICENSE
 ```
 
 ---
@@ -501,20 +562,26 @@ Dockerfile · docker-compose.yml · .github/workflows/ci.yml · LICENSE
 - **Circuit Breaker por URL de assinante**: um receptor fora do ar não consome workers nem degrada os demais merchants. Depois do tempo em `OPEN`, chamadas de teste em `HALF_OPEN` recuperam o fluxo automaticamente.
 - **`nextAttemptAt` + visibility timeout**: o worker marca a entrega como "em processamento" por um tempo de visibilidade usando o próprio campo, sem estados extras; se o worker morrer, o scheduler republica a entrega órfã.
 - **Perfil default sem infraestrutura externa**: qualquer pessoa (ou avaliador) roda o projeto com `mvn spring-boot:run` e vê todo o fluxo funcionando; o perfil `docker` usa a stack real com o mesmo código de negócio.
-- **Segurança de webhooks**: assinatura sobre `timestamp + "." + corpo` (evita replay de payload e permite tolerância de relógio), comparação em tempo constante e secret do merchant exibido apenas na criação.
-- **Trade-offs conhecidos / limitações**: TTL/limpeza automática de `idempotency_keys` e `outbox_events` antigos não está implementada; secrets de webhook são armazenados em texto (em produção deveriam ser cifrados com KMS/Vault); o contador de rate limit é de janela fixa (permite rajada na virada da janela); `OutboxPublisher` pressupõe instância única (para múltiplas instâncias seria necessário `FOR UPDATE SKIP LOCKED` ou lock distribuído); o saque Pix é simulado (não há chamada a um PSP real).
+- **Segurança de webhooks**: assinatura sobre `timestamp + "." + corpo` (evita replay de payload e permite tolerância de relógio), comparação em tempo constante e secret do merchant exibido apenas na criação/rotação.
+- **Segredos cifrados em repouso**: o secret HMAC nunca é gravado em texto puro; usa-se AES-256-GCM com IV aleatório por valor e chave derivada da passphrase configurada (`SecretCipher`). A rotação de secret é uma operação de primeira classe (`rotate-secret`) e o novo valor vale imediatamente para as próximas tentativas de entrega.
+- **Outbox escalável horizontalmente**: `SELECT ... FOR UPDATE SKIP LOCKED` permite que várias instâncias do gateway façam poll na mesma tabela sem duplicar trabalho; a publicação e a marcação de `processed_at` acontecem na mesma transação (um ciclo que falha sofre rollback e é repetido).
+- **Conciliação e retenção**: a carteira é apenas o saldo corrente; o ledger é a fonte contábil — o endpoint de conciliação prova a igualdade `saldo = Σ créditos − Σ débitos`. O `RetentionScheduler` limpa idempotency keys expiradas e eventos de outbox já processados.
+- **Trade-offs conhecidos / limitações**: o contador de rate limit é de janela fixa (permite rajada na virada da janela); a passphrase de cifragem vem de variável de ambiente (em produção o ideal é KMS/Vault com rotação de chaves); reembolsos são totais (não há reembolso parcial nem estorno de pagamento após saque sem saldo — nesse caso retorna `INSUFFICIENT_FUNDS`); o saque Pix é simulado (não há chamada a um PSP real); não há tracing distribuído (OpenTelemetry) nem frontend SPA separado (o dashboard é um único HTML servido pelo próprio Spring Boot).
 
 ---
 
 ## Próximos passos
 
 - [ ] Integração real com um PSP (Efí, Asaas, PagBank) e conciliação por `endToEndId`
-- [ ] Cifrar secrets de webhook (KMS/Vault) e rotação de chaves do JWT
-- [ ] `FOR UPDATE SKIP LOCKED` no outbox para escala horizontal
-- [ ] Teste de carga (k6/Gatling) comprovando Virtual Threads sob concorrência
+- [ ] Reembolsos parciais e política de estorno quando o saldo já foi sacado
 - [ ] OpenTelemetry (traces ponta a ponta API → broker → worker)
-- [ ] Frontend Angular/React com dashboard administrativo avançado
-- [ ] Cleanup agendado de idempotency keys/outbox antigos e particionamento das tabelas
+- [ ] Frontend Angular/React consumindo a API (o dashboard atual é um HTML único sem build)
+- [x] Cifrar secrets de webhook em repouso com AES-256-GCM + rotação de secret
+- [x] `FOR UPDATE SKIP LOCKED` no outbox para escala horizontal
+- [x] Cleanup agendado de idempotency keys expiradas e outbox processada
+- [x] Conciliação contábil carteira × ledger
+- [x] Script de teste de carga k6 incluído no repositório (`load-tests/pix-flow.js`)
+- [x] Pipeline de CI/CD com Testcontainers, cobertura JaCoCo e publicação da imagem no GHCR
 
 ---
 

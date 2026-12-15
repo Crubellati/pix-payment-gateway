@@ -9,6 +9,7 @@ public class AppProperties {
 
     private final Messaging messaging = new Messaging();
     private final Redis redis = new Redis();
+    private final Security security = new Security();
     private final Jwt jwt = new Jwt();
     private final Psp psp = new Psp();
     private final Idempotency idempotency = new Idempotency();
@@ -16,10 +17,12 @@ public class AppProperties {
     private final Outbox outbox = new Outbox();
     private final Charges charges = new Charges();
     private final Webhooks webhooks = new Webhooks();
+    private final Retention retention = new Retention();
     private final Demo demo = new Demo();
 
     public Messaging getMessaging() { return messaging; }
     public Redis getRedis() { return redis; }
+    public Security getSecurity() { return security; }
     public Jwt getJwt() { return jwt; }
     public Psp getPsp() { return psp; }
     public Idempotency getIdempotency() { return idempotency; }
@@ -27,7 +30,27 @@ public class AppProperties {
     public Outbox getOutbox() { return outbox; }
     public Charges getCharges() { return charges; }
     public Webhooks getWebhooks() { return webhooks; }
+    public Retention getRetention() { return retention; }
     public Demo getDemo() { return demo; }
+
+    public static class Security {
+        /** Passphrase used to derive the AES-256-GCM key that encrypts webhook secrets at rest. */
+        private String webhookSecretKey = "dev-webhook-secret-encryption-key-change-me";
+        public String getWebhookSecretKey() { return webhookSecretKey; }
+        public void setWebhookSecretKey(String webhookSecretKey) { this.webhookSecretKey = webhookSecretKey; }
+    }
+
+    public static class Retention {
+        private boolean enabled = true;
+        private long intervalMs = 3_600_000L;
+        private Duration processedOutboxRetention = Duration.ofDays(7);
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public long getIntervalMs() { return intervalMs; }
+        public void setIntervalMs(long intervalMs) { this.intervalMs = intervalMs; }
+        public Duration getProcessedOutboxRetention() { return processedOutboxRetention; }
+        public void setProcessedOutboxRetention(Duration processedOutboxRetention) { this.processedOutboxRetention = processedOutboxRetention; }
+    }
 
     public static class Messaging {
         /** local | rabbit */

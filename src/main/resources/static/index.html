@@ -231,6 +231,7 @@
             <span class="muted mono" id="newChargeTxid"></span>
             <span class="grow"></span>
             <button class="btn secondary sm" type="button" data-action="copy-new">Copiar código</button>
+            <button class="btn secondary sm" type="button" data-action="retry-new">Testar idempotência (reenviar)</button>
             <button class="btn sm" type="button" data-action="pay-new">Simular pagamento (PSP)</button>
           </div>
         </div>
@@ -240,6 +241,7 @@
         <h2>Carteira</h2>
         <div class="muted">Saldo disponível</div>
         <div id="walletBalance" class="balance">R$ 0,00</div>
+        <div class="muted" style="margin:-6px 0 12px"><span id="reconPill" class="pill">conciliação contábil…</span></div>
         <form id="payoutForm" class="row" style="align-items:flex-end">
           <div class="grow">
             <label for="payoutAmount">Solicitar saque Pix simulado (R$)</label>
@@ -289,6 +291,39 @@
         <div id="eventLog" class="event-log"><div class="empty">Aguardando eventos de pagamento…</div></div>
       </div>
     </div>
+
+    <div class="card">
+      <h2>Assinaturas de webhook (merchant)</h2>
+      <p class="muted" style="margin-top:-6px">O secret HMAC é armazenado cifrado no banco (AES-256-GCM) e exibido em texto puro somente na criação ou rotação.</p>
+      <form id="subForm" class="row" style="align-items:flex-end;margin-bottom:14px">
+        <div class="grow">
+          <label for="subUrl">URL de destino (http/https)</label>
+          <input id="subUrl" type="url" placeholder="https://meu-sistema.com/webhooks/pix" value="http://localhost:8080/api/v1/demo/webhook-sink" required>
+        </div>
+        <div style="width:190px">
+          <label for="subEvents">Eventos</label>
+          <select id="subEvents">
+            <option value="*">Todos os eventos</option>
+            <option value="charge.paid">charge.paid</option>
+            <option value="charge.refunded">charge.refunded</option>
+          </select>
+        </div>
+        <button class="btn" type="submit">Assinar webhook</button>
+      </form>
+      <div id="secretBox" class="pix-box hidden" style="margin-top:0;margin-bottom:14px">
+        <div class="row" style="justify-content:space-between">
+          <strong>Novo secret HMAC — copie agora, não será exibido novamente</strong>
+          <button class="btn secondary sm" type="button" data-action="copy-secret">Copiar secret</button>
+        </div>
+        <div id="secretValue" class="payload mono"></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>URL</th><th>Eventos</th><th>Status</th><th>Ações</th></tr></thead>
+          <tbody id="subsBody"><tr><td colspan="4" class="empty">Carregando…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
   </section>
 </main>
 
@@ -304,7 +339,11 @@
 <script>
 (() => {
   const $ = (sel) => document.querySelector(sel);
-  const state = { token: localStorage.getItem('pixgw_token') || null, charges: [], newCharge: null, eventsource: null, refreshTimer: null };
+  const state = {
+    token: localStorage.getItem('pixgw_token') || null,
+    charges: [], subscriptions: [], newCharge: null, lastChargeRequest: null, lastSecret: null,
+    eventsource: null, refreshTimer: null
+  };
   const STATUS_LABEL = { PENDING: 'PENDING', PAID: 'PAID', REFUNDED: 'REFUNDED', EXPIRED: 'EXPIRED', DELIVERED: 'DELIVERED', FAILED: 'FAILED', DEAD_LETTER: 'DEAD_LETTER' };
 
   function escapeHtml(value) {
@@ -394,7 +433,7 @@
   // ------------------------------------------------------------------ data loading
   async function refreshAll(silent = false) {
     try {
-      await Promise.all([loadWallet(), loadCharges(), loadDeliveries(), loadLedger()]);
+      await Promise.all([loadWallet(), loadCharges(), loadDeliveries(), loadLedger(), loadSubscriptions(), loadReconciliation()]);
     } catch (error) {
       if (!silent) toast(error.message, 'error');
     }
@@ -403,6 +442,58 @@
     const { data } = await api('/api/v1/wallet');
     $('#walletBalance').textContent = money(data.balanceCents);
     $('#statBalance').textContent = money(data.balanceCents);
+  }
+  async function loadReconciliation() {
+    const { data } = await api('/api/v1/wallet/reconciliation');
+    const pill = $('#reconPill');
+    if (data.consistent) {
+      pill.textContent = `conciliado ✓ saldo = ledger (${data.ledgerEntries} lançamentos)`;
+      pill.className = 'pill ok';
+    } else {
+      pill.textContent = `divergência: carteira ${money(data.walletBalanceCents)} x ledger ${money(data.ledgerBalanceCents)}`;
+      pill.className = 'pill off';
+    }
+  }
+  async function loadSubscriptions() {
+    const { data } = await api('/api/v1/webhooks/subscriptions');
+    state.subscriptions = Array.isArray(data) ? data : [];
+    const body = $('#subsBody');
+    if (!state.subscriptions.length) {
+      body.innerHTML = '<tr><td colspan="4" class="empty">Nenhuma assinatura de webhook ainda.</td></tr>';
+      return;
+    }
+    body.innerHTML = state.subscriptions.map((sub) => `<tr>
+      <td class="mono" style="font-size:12px">${escapeHtml(sub.url)}</td>
+      <td>${(sub.events || ['*']).map((e) => `<span class="pill">${escapeHtml(e)}</span>`).join(' ')}</td>
+      <td>${sub.active ? '<span class="badge b-DELIVERED">ATIVA</span>' : '<span class="badge b-EXPIRED">INATIVA</span>'}</td>
+      <td class="actions">${sub.active ? `<button class="btn secondary sm" type="button" data-action="rotate" data-id="${escapeHtml(sub.id)}">Rotacionar secret</button>` : ''}</td>
+    </tr>`).join('');
+  }
+  function showSecret(secret) {
+    state.lastSecret = secret;
+    $('#secretBox').classList.remove('hidden');
+    $('#secretValue').textContent = secret;
+  }
+  async function createSubscription(event) {
+    event.preventDefault();
+    const url = $('#subUrl').value.trim();
+    const eventsValue = $('#subEvents').value;
+    const events = eventsValue === '*' ? [] : [eventsValue];
+    try {
+      const { data } = await api('/api/v1/webhooks/subscriptions', {
+        method: 'POST', body: JSON.stringify({ url, events })
+      });
+      showSecret(data.secret);
+      toast('Assinatura de webhook criada');
+      loadSubscriptions();
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function rotateSecret(id) {
+    try {
+      const { data } = await api('/api/v1/webhooks/subscriptions/' + encodeURIComponent(id) + '/rotate-secret', { method: 'POST' });
+      showSecret(data.secret);
+      toast('Novo secret gerado (o anterior deixa de valer para novas entregas)');
+    } catch (error) { toast(error.message, 'error'); }
   }
   async function loadCharges() {
     const { data } = await api('/api/v1/charges?size=10');
@@ -473,18 +564,33 @@
     const amountCents = Math.round(parseFloat($('#amount').value) * 100);
     if (!amountCents || amountCents <= 0) { toast('Informe um valor válido', 'error'); return; }
     try {
+      const requestBody = JSON.stringify({ amountCents, description: $('#description').value || null });
+      const idempotencyKey = newKey();
       const { data } = await api('/api/v1/charges', {
         method: 'POST',
-        headers: { 'Idempotency-Key': newKey() },
-        body: JSON.stringify({ amountCents, description: $('#description').value || null })
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: requestBody
       });
       state.newCharge = data;
+      state.lastChargeRequest = { key: idempotencyKey, body: requestBody };
       $('#newChargeBox').classList.remove('hidden');
       $('#newChargePayload').textContent = data.pixCopiaECola;
       $('#newChargeTxid').textContent = 'txid ' + data.txid;
       $('#newChargeStatus').outerHTML = `<span id="newChargeStatus" class="badge b-${escapeHtml(data.status)}">${escapeHtml(data.status)}</span>`;
       toast('Cobrança criada: ' + money(data.amountCents));
       refreshAll(true);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function retryLastCharge() {
+    if (!state.lastChargeRequest) return;
+    try {
+      const { data, response } = await api('/api/v1/charges', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': state.lastChargeRequest.key },
+        body: state.lastChargeRequest.body
+      });
+      const replayed = response.headers.get('Idempotent-Replayed');
+      toast(`Replay idempotente (Idempotent-Replayed: ${replayed}) — mesmo txid ${shortId(data.txid)}, nenhuma cobrança duplicada`);
     } catch (error) { toast(error.message, 'error'); }
   }
   async function payCharge(txid) {
@@ -574,6 +680,7 @@
     $('#btnLogout').addEventListener('click', logout);
     $('#chargeForm').addEventListener('submit', createCharge);
     $('#payoutForm').addEventListener('submit', payout);
+    $('#subForm').addEventListener('submit', createSubscription);
     document.addEventListener('click', (event) => {
       const button = event.target.closest('button[data-action]');
       if (!button) return;
@@ -582,13 +689,18 @@
       if (action === 'pay') payCharge(id);
       else if (action === 'refund') refundCharge(id);
       else if (action === 'replay') replayDelivery(id);
+      else if (action === 'rotate') rotateSecret(id);
       else if (action === 'copy') {
         const charge = state.charges.find((c) => c.txid === id);
         if (charge) copyText(charge.pixCopiaECola);
       } else if (action === 'copy-new') {
         if (state.newCharge) copyText(state.newCharge.pixCopiaECola);
+      } else if (action === 'copy-secret') {
+        if (state.lastSecret) copyText(state.lastSecret);
       } else if (action === 'pay-new') {
         if (state.newCharge) payCharge(state.newCharge.txid);
+      } else if (action === 'retry-new') {
+        retryLastCharge();
       }
     });
     if (state.token) enterApp();

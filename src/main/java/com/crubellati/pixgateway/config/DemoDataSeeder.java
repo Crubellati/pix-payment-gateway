@@ -11,6 +11,7 @@ import com.crubellati.pixgateway.repository.LedgerEntryRepository;
 import com.crubellati.pixgateway.repository.MerchantRepository;
 import com.crubellati.pixgateway.repository.WalletRepository;
 import com.crubellati.pixgateway.repository.WebhookSubscriptionRepository;
+import com.crubellati.pixgateway.security.SecretCipher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
@@ -34,6 +35,7 @@ public class DemoDataSeeder implements ApplicationRunner {
     private final LedgerEntryRepository ledgerEntryRepository;
     private final WebhookSubscriptionRepository subscriptionRepository;
     private final PasswordEncoder passwordEncoder;
+    private final SecretCipher secretCipher;
     private final AppProperties properties;
     private final Clock clock;
 
@@ -42,6 +44,7 @@ public class DemoDataSeeder implements ApplicationRunner {
                           LedgerEntryRepository ledgerEntryRepository,
                           WebhookSubscriptionRepository subscriptionRepository,
                           PasswordEncoder passwordEncoder,
+                          SecretCipher secretCipher,
                           AppProperties properties,
                           Clock clock) {
         this.merchantRepository = merchantRepository;
@@ -49,6 +52,7 @@ public class DemoDataSeeder implements ApplicationRunner {
         this.ledgerEntryRepository = ledgerEntryRepository;
         this.subscriptionRepository = subscriptionRepository;
         this.passwordEncoder = passwordEncoder;
+        this.secretCipher = secretCipher;
         this.properties = properties;
         this.clock = clock;
     }
@@ -76,11 +80,11 @@ public class DemoDataSeeder implements ApplicationRunner {
                     "Initial demo balance", now));
         }
         if (withWebhook) {
-            String secret = "whsec_demo_" + HmacUtils.randomHex(12);
+            String plaintextSecret = "whsec_demo_" + HmacUtils.randomHex(12);
             WebhookSubscription subscription = WebhookSubscription.create(
-                    merchant.getId(), properties.getDemo().getWebhookUrl(), secret, "*", now);
+                    merchant.getId(), properties.getDemo().getWebhookUrl(), secretCipher.encrypt(plaintextSecret), "*", now);
             subscriptionRepository.save(subscription);
-            log.info("Demo webhook subscription created -> {} (secret: {})", properties.getDemo().getWebhookUrl(), secret);
+            log.info("Demo webhook subscription created -> {} (secret: {})", properties.getDemo().getWebhookUrl(), plaintextSecret);
         }
         log.info("Seeded {} user: {} / {}", role, email, password);
     }

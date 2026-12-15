@@ -49,10 +49,12 @@ jobs:
           done
           exit 1
 
-      - name: Upload test reports
+      - name: Upload test reports and coverage
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-reports
-          path: target/*-reports/
+          path: |
+            target/*-reports/
+            target/site/jacoco/
           retention-days: 7
