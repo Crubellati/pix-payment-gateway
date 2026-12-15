@@ -22,6 +22,8 @@
         <jjwt.version>0.12.6</jjwt.version>
         <resilience4j.version>2.2.0</resilience4j.version>
         <springdoc.version>2.6.0</springdoc.version>
+        <!-- 1.21.x negotiates Docker API v1.44+, required by recent Docker Engine releases -->
+        <testcontainers.version>1.21.4</testcontainers.version>
     </properties>
 
     <dependencies>
