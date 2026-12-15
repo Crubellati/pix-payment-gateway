@@ -174,9 +174,11 @@ public class ChargeService {
                     Charge fresh = chargeRepository.findByTxid(candidate.getTxid()).orElse(null);
                     if (fresh != null && fresh.getStatus() == ChargeStatus.PENDING
                             && fresh.getExpiresAt().isBefore(clock.instant())) {
+                        Instant now = clock.instant();
                         fresh.markExpired();
                         chargeRepository.save(fresh);
-                        log.info("Charge {} expired", fresh.getTxid());
+                        outboxEventRepository.save(OutboxEvents.chargeExpired(fresh, objectMapper, now));
+                        log.info("Charge {} expired (charge.expired event queued)", fresh.getTxid());
                     }
                     return null;
                 });

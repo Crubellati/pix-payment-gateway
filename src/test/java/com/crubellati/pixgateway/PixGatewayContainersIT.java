@@ -89,6 +89,20 @@ class PixGatewayContainersIT {
         assertThat(client.json(health).get("status").asText()).isEqualTo("UP");
 
         ApiTestClient.AuthSession auth = client.registerAndLogin("containers");
+
+        // API key lifecycle on real PostgreSQL (V3 migration): create, authenticate with X-API-Key, revoke
+        ResponseEntity<String> apiKeyResponse = client.postJson("/api/v1/api-keys", auth.token(), null,
+                "{\"name\":\"containers-it\"}");
+        assertThat(apiKeyResponse.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        JsonNode apiKeyJson = client.json(apiKeyResponse);
+        String rawApiKey = apiKeyJson.get("apiKey").asText();
+        assertThat(rawApiKey).startsWith("pixk_");
+        assertThat(client.getWithApiKey("/api/v1/wallet", rawApiKey).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.delete("/api/v1/api-keys/" + apiKeyJson.get("id").asText(), auth.token()).getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+        assertThat(client.getWithApiKey("/api/v1/wallet", rawApiKey).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+
         try (LocalWebhookReceiver receiver = new LocalWebhookReceiver(200)) {
             ResponseEntity<String> subscription = client.postJson("/api/v1/webhooks/subscriptions", auth.token(), null,
                     "{\"url\":\"" + receiver.url() + "\",\"events\":[\"charge.paid\",\"charge.refunded\"]}");

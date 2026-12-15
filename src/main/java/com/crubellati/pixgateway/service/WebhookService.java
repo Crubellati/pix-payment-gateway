@@ -35,7 +35,7 @@ import java.util.UUID;
 @Service
 public class WebhookService {
 
-    private static final Set<String> SUPPORTED_EVENTS = Set.of("charge.paid", "charge.refunded");
+    private static final Set<String> SUPPORTED_EVENTS = Set.of("charge.paid", "charge.refunded", "charge.expired");
     private static final int SECRET_RANDOM_BYTES = 16;
 
     private final WebhookSubscriptionRepository subscriptionRepository;

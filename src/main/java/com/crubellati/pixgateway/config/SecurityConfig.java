@@ -5,6 +5,8 @@ import com.crubellati.pixgateway.security.JwtAuthenticationFilter;
 import com.crubellati.pixgateway.security.RateLimitFilter;
 import com.crubellati.pixgateway.security.RateLimiter;
 import com.crubellati.pixgateway.security.AuthenticatedMerchant;
+import com.crubellati.pixgateway.service.ApiKeyService;
+import com.crubellati.pixgateway.web.RequestIdFilter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletResponse;
@@ -37,10 +39,12 @@ public class SecurityConfig {
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
                                                    AuthenticatedMerchant jwtService,
                                                    MerchantRepository merchantRepository,
+                                                   ApiKeyService apiKeyService,
                                                    RateLimiter rateLimiter,
                                                    AppProperties properties,
                                                    ObjectMapper objectMapper) throws Exception {
-        JwtAuthenticationFilter jwtFilter = new JwtAuthenticationFilter(jwtService, merchantRepository);
+        JwtAuthenticationFilter jwtFilter = new JwtAuthenticationFilter(jwtService, merchantRepository, apiKeyService);
+        RequestIdFilter requestIdFilter = new RequestIdFilter();
         RateLimitFilter rateLimitFilter = new RateLimitFilter(rateLimiter, properties, objectMapper);
 
         http
@@ -66,7 +70,8 @@ public class SecurityConfig {
                                 writeError(response, objectMapper, 401, "UNAUTHORIZED", "Authentication required", request.getRequestURI()))
                         .accessDeniedHandler((request, response, accessDeniedException) ->
                                 writeError(response, objectMapper, 403, "FORBIDDEN", "Access denied", request.getRequestURI())))
-                .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(requestIdFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(jwtFilter, RequestIdFilter.class)
                 .addFilterAfter(rateLimitFilter, JwtAuthenticationFilter.class);
         return http.build();
     }

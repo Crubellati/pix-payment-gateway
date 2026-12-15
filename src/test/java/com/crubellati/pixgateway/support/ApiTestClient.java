@@ -65,6 +65,35 @@ public class ApiTestClient {
         return send(builder.build());
     }
 
+    public ResponseEntity<String> getWithHeader(String path, String token, String headerName, String headerValue) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .timeout(Duration.ofSeconds(30))
+                .GET();
+        if (token != null) {
+            builder.header("Authorization", "Bearer " + token);
+        }
+        if (headerName != null && headerValue != null) {
+            builder.header(headerName, headerValue);
+        }
+        return send(builder.build());
+    }
+
+    public ResponseEntity<String> getWithApiKey(String path, String apiKey) {
+        return getWithHeader(path, null, "X-API-Key", apiKey);
+    }
+
+    public ResponseEntity<String> postJsonWithApiKey(String path, String apiKey, String idempotencyKey, String jsonBody) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .timeout(Duration.ofSeconds(30))
+                .header("Content-Type", "application/json")
+                .header("X-API-Key", apiKey);
+        if (idempotencyKey != null) {
+            builder.header("Idempotency-Key", idempotencyKey);
+        }
+        builder.POST(HttpRequest.BodyPublishers.ofString(jsonBody == null ? "" : jsonBody, StandardCharsets.UTF_8));
+        return send(builder.build());
+    }
+
     public ResponseEntity<byte[]> getBinary(String path, String token) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .timeout(Duration.ofSeconds(30))

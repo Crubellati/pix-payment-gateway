@@ -47,6 +47,27 @@ class OutboxEventsTest {
     }
 
     @Test
+    void chargeExpiredEnvelopeCarriesExpirationData() throws Exception {
+        Charge charge = Charge.create(UUID.randomUUID(), "TXEXPIRED1", 7000L, "Expired charge",
+                "000201...", NOW.minusSeconds(1), NOW.minusSeconds(3600));
+        charge.markExpired();
+
+        OutboxEvent event = OutboxEvents.chargeExpired(charge, mapper, NOW);
+
+        assertThat(event.getEventType()).isEqualTo("charge.expired");
+        assertThat(event.getAggregateId()).isEqualTo("TXEXPIRED1");
+        JsonNode root = mapper.readTree(event.getPayload());
+        assertThat(root.get("type").asText()).isEqualTo("charge.expired");
+        assertThat(root.get("createdAt").asText()).isEqualTo(NOW.toString());
+        JsonNode data = root.get("data");
+        assertThat(data.get("txid").asText()).isEqualTo("TXEXPIRED1");
+        assertThat(data.get("merchantId").asText()).isEqualTo(charge.getMerchantId().toString());
+        assertThat(data.get("amountCents").asLong()).isEqualTo(7000L);
+        assertThat(data.get("status").asText()).isEqualTo("EXPIRED");
+        assertThat(data.get("expiredAt").asText()).isEqualTo(NOW.toString());
+    }
+
+    @Test
     void chargeRefundedEnvelopeCarriesPartialRefundBreakdown() throws Exception {
         Charge charge = paidCharge(10000L);
         charge.refund(3000L, NOW.plusSeconds(5));

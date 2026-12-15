@@ -124,8 +124,12 @@ class PixGatewayFlowIntegrationTest {
     }
 
     private String subscribe(ApiTestClient.AuthSession auth, String url) {
+        return subscribe(auth, url, "\"charge.paid\",\"charge.refunded\"");
+    }
+
+    private String subscribe(ApiTestClient.AuthSession auth, String url, String eventsJsonArray) {
         ResponseEntity<String> response = client.postJson("/api/v1/webhooks/subscriptions", auth.token(), null,
-                "{\"url\":\"" + url + "\",\"events\":[\"charge.paid\",\"charge.refunded\"]}");
+                "{\"url\":\"" + url + "\",\"events\":[" + eventsJsonArray + "]}");
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         JsonNode json = client.json(response);
         assertThat(json.get("secret").asText()).startsWith("whsec_");
@@ -942,5 +946,100 @@ class PixGatewayFlowIntegrationTest {
         JsonNode reconciliation = client.json(client.get("/api/v1/wallet/reconciliation", auth.token()));
         assertThat(reconciliation.get("consistent").asBoolean()).isTrue();
         assertThat(reconciliation.get("ledgerBalanceCents").asLong()).isEqualTo(4000L);
+    }
+
+    @Test
+    void apiKeysAuthenticateMachineClientsAndCanBeRevoked() {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("api-key-owner");
+        ApiTestClient.AuthSession other = client.registerAndLogin("api-key-other");
+
+        ResponseEntity<String> created = client.postJson("/api/v1/api-keys", auth.token(), null, "{\"name\":\"CI pipeline\"}");
+        assertThat(created.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        JsonNode createdJson = client.json(created);
+        String rawApiKey = createdJson.get("apiKey").asText();
+        assertThat(rawApiKey).startsWith("pixk_").hasSize(53);
+        assertThat(createdJson.get("keyPrefix").asText()).isEqualTo(rawApiKey.substring(0, 12));
+        assertThat(createdJson.get("name").asText()).isEqualTo("CI pipeline");
+        assertThat(createdJson.get("active").asBoolean()).isTrue();
+        String apiKeyId = createdJson.get("id").asText();
+
+        // Listing never exposes the raw key
+        JsonNode listed = client.json(client.get("/api/v1/api-keys", auth.token()));
+        assertThat(listed).hasSize(1);
+        assertThat(listed.get(0).has("apiKey")).isFalse();
+        assertThat(listed.get(0).get("keyPrefix").asText()).isEqualTo(rawApiKey.substring(0, 12));
+
+        // X-API-Key authenticates as the merchant on regular API endpoints (including money-moving operations)
+        ResponseEntity<String> walletViaApiKey = client.getWithApiKey("/api/v1/wallet", rawApiKey);
+        assertThat(walletViaApiKey.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.json(walletViaApiKey).get("balanceCents").asLong()).isZero();
+
+        ResponseEntity<String> chargeViaApiKey = client.postJsonWithApiKey("/api/v1/charges", rawApiKey,
+                "api-key-charge-" + UUID.randomUUID(), "{\"amountCents\":777,\"description\":\"Created via API key\"}");
+        assertThat(chargeViaApiKey.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        String txid = client.json(chargeViaApiKey).get("txid").asText();
+        assertThat(client.getWithApiKey("/api/v1/charges/" + txid, rawApiKey).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.get("/api/v1/charges/" + txid, auth.token()).getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // Invalid key -> 401
+        assertThat(client.getWithApiKey("/api/v1/wallet", "pixk_invalid").getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        // Another merchant cannot revoke this key
+        ResponseEntity<String> crossRevoke = client.delete("/api/v1/api-keys/" + apiKeyId, other.token());
+        assertThat(crossRevoke.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(client.getWithApiKey("/api/v1/wallet", rawApiKey).getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // Revoke -> key stops working immediately
+        ResponseEntity<String> revoked = client.delete("/api/v1/api-keys/" + apiKeyId, auth.token());
+        assertThat(revoked.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.json(revoked).get("active").asBoolean()).isFalse();
+        assertThat(client.json(revoked).has("apiKey")).isFalse();
+        assertThat(client.getWithApiKey("/api/v1/wallet", rawApiKey).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void expiredChargeEmitsSignedChargeExpiredWebhook() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("expired-webhook");
+        try (LocalWebhookReceiver receiver = new LocalWebhookReceiver(200)) {
+            String secret = subscribe(auth, receiver.url(), "\"charge.paid\",\"charge.expired\"");
+            String txid = createCharge(auth, 3000L, "Expiring charge");
+            jdbcTemplate.update("update charges set expires_at = ? where txid = ?",
+                    Timestamp.from(Instant.now().minus(Duration.ofMinutes(5))), txid);
+
+            chargeService.expirePendingCharges();
+
+            assertThat(getCharge(auth, txid).get("status").asText()).isEqualTo("EXPIRED");
+            Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                    assertThat(receiver.received()).hasSize(1));
+            LocalWebhookReceiver.ReceivedWebhook delivered = receiver.received().getFirst();
+            String signedContent = delivered.headers().get("x-pix-timestamp") + "." + delivered.body();
+            assertThat(delivered.headers().get("x-pix-event")).isEqualTo("charge.expired");
+            assertThat(HmacUtils.verifySha256Header(secret, signedContent, delivered.headers().get("x-pix-signature"))).isTrue();
+            JsonNode payload = client.json(delivered.body());
+            assertThat(payload.get("type").asText()).isEqualTo("charge.expired");
+            assertThat(payload.get("data").get("txid").asText()).isEqualTo(txid);
+            assertThat(payload.get("data").get("amountCents").asLong()).isEqualTo(3000L);
+            assertThat(payload.get("data").get("status").asText()).isEqualTo("EXPIRED");
+            assertThat(payload.get("data").get("expiredAt").asText()).isNotBlank();
+        }
+    }
+
+    @Test
+    void requestIdHeaderIsGeneratedOrEchoedSafely() {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("request-id");
+
+        ResponseEntity<String> generated = client.get("/api/v1/wallet", auth.token());
+        assertThat(generated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String generatedId = generated.getHeaders().getFirst("X-Request-Id");
+        assertThat(generatedId).isNotBlank();
+        assertThat(UUID.fromString(generatedId)).isNotNull();
+
+        ResponseEntity<String> echoed = client.getWithHeader("/api/v1/wallet", auth.token(), "X-Request-Id", "req-12345678");
+        assertThat(echoed.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(echoed.getHeaders().getFirst("X-Request-Id")).isEqualTo("req-12345678");
+
+        ResponseEntity<String> sanitized = client.getWithHeader("/api/v1/wallet", auth.token(), "X-Request-Id", "bad value!");
+        assertThat(sanitized.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(sanitized.getHeaders().getFirst("X-Request-Id")).isNotBlank().isNotEqualTo("bad value!");
     }
 }

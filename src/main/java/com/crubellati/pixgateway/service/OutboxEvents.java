@@ -14,6 +14,7 @@ public final class OutboxEvents {
 
     public static final String CHARGE_PAID = "charge.paid";
     public static final String CHARGE_REFUNDED = "charge.refunded";
+    public static final String CHARGE_EXPIRED = "charge.expired";
 
     private OutboxEvents() {
     }
@@ -43,6 +44,17 @@ public final class OutboxEvents {
         data.put("refundedAt", charge.getRefundedAt().toString());
         String payload = envelope(mapper, CHARGE_REFUNDED, now, data);
         return OutboxEvent.create(charge.getMerchantId(), charge.getTxid(), CHARGE_REFUNDED, payload, now);
+    }
+
+    public static OutboxEvent chargeExpired(Charge charge, ObjectMapper mapper, Instant now) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("txid", charge.getTxid());
+        data.put("merchantId", charge.getMerchantId().toString());
+        data.put("amountCents", charge.getAmountCents());
+        data.put("status", charge.getStatus().name());
+        data.put("expiredAt", now.toString());
+        String payload = envelope(mapper, CHARGE_EXPIRED, now, data);
+        return OutboxEvent.create(charge.getMerchantId(), charge.getTxid(), CHARGE_EXPIRED, payload, now);
     }
 
     public static String envelope(ObjectMapper mapper, String type, Instant now, Map<String, Object> data) {
