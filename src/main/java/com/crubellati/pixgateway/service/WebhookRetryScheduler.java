@@ -5,6 +5,8 @@ import com.crubellati.pixgateway.domain.WebhookDelivery;
 import com.crubellati.pixgateway.messaging.MessageBus;
 import com.crubellati.pixgateway.messaging.QueueNames;
 import com.crubellati.pixgateway.repository.WebhookDeliveryRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -20,6 +22,8 @@ import java.util.List;
 @Component
 public class WebhookRetryScheduler {
 
+    private static final Logger log = LoggerFactory.getLogger(WebhookRetryScheduler.class);
+
     private final WebhookDeliveryRepository deliveryRepository;
     private final MessageBus messageBus;
     private final Clock clock;
@@ -32,11 +36,20 @@ public class WebhookRetryScheduler {
 
     @Scheduled(fixedDelayString = "${app.webhooks.retry-scheduler-interval-ms:1000}")
     public void republishDueDeliveries() {
-        List<WebhookDelivery> due = deliveryRepository
-                .findTop100ByStatusInAndNextAttemptAtLessThanEqualOrderByNextAttemptAtAsc(
-                        List.of(DeliveryStatus.PENDING, DeliveryStatus.FAILED), clock.instant());
+        List<WebhookDelivery> due;
+        try {
+            due = deliveryRepository.findTop100ByStatusInAndNextAttemptAtLessThanEqualOrderByNextAttemptAtAsc(
+                    List.of(DeliveryStatus.PENDING, DeliveryStatus.FAILED), clock.instant());
+        } catch (Exception e) {
+            log.warn("Retry scheduler poll failed (database unavailable?): {}", e.getMessage());
+            return;
+        }
         for (WebhookDelivery delivery : due) {
-            messageBus.publish(QueueNames.WEBHOOK_DELIVERIES, delivery.getId().toString());
+            try {
+                messageBus.publish(QueueNames.WEBHOOK_DELIVERIES, delivery.getId().toString());
+            } catch (Exception e) {
+                log.warn("Retry scheduler could not publish delivery {}: {}", delivery.getId(), e.getMessage());
+            }
         }
     }
 }

@@ -6,9 +6,12 @@ import com.crubellati.pixgateway.support.LocalWebhookReceiver;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.awaitility.Awaitility;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -34,6 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("docker")
 @Testcontainers(disabledWithoutDocker = true)
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class PixGatewayContainersIT {
 
     @Container
@@ -77,6 +81,15 @@ class PixGatewayContainersIT {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Autowired
+    private ConfigurableApplicationContext applicationContext;
+
+    /** Close the Spring context while containers are still running for a clean, fast shutdown. */
+    @AfterAll
+    void closeApplicationContext() {
+        applicationContext.close();
+    }
 
     @Test
     void fullPaymentFlowRunsOnPostgresRedisAndRabbitMq() throws Exception {

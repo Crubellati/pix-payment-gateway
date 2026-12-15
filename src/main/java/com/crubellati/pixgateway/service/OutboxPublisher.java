@@ -37,7 +37,13 @@ public class OutboxPublisher {
 
     @Scheduled(fixedDelayString = "${app.outbox.poll-interval-ms:500}")
     public void publishPendingEvents() {
-        List<OutboxEvent> pending = outboxEventRepository.findByProcessedAtIsNullOrderByCreatedAtAsc();
+        List<OutboxEvent> pending;
+        try {
+            pending = outboxEventRepository.findByProcessedAtIsNullOrderByCreatedAtAsc();
+        } catch (Exception e) {
+            log.warn("Outbox poll failed (database unavailable?): {}", e.getMessage());
+            return;
+        }
         int published = 0;
         for (OutboxEvent event : pending) {
             if (published >= properties.getOutbox().getBatchSize()) {
@@ -49,9 +55,13 @@ public class OutboxPublisher {
                 outboxEventRepository.save(event);
                 published++;
             } catch (Exception e) {
-                event.registerFailedAttempt();
-                outboxEventRepository.save(event);
                 log.error("Failed to publish outbox event {} (will retry): {}", event.getId(), e.getMessage());
+                try {
+                    event.registerFailedAttempt();
+                    outboxEventRepository.save(event);
+                } catch (Exception ignored) {
+                    // database unavailable; the visibility timeout/next poll will pick it up again
+                }
                 break;
             }
         }
