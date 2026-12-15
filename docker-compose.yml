@@ -55,6 +55,9 @@ services:
       PSP_WEBHOOK_SECRET: ${PSP_WEBHOOK_SECRET:-dev-psp-webhook-secret-change-me}
       WEBHOOK_SECRET_ENCRYPTION_KEY: ${WEBHOOK_SECRET_ENCRYPTION_KEY:-change-me-in-production-webhook-secret-encryption-key}
       DEMO_WEBHOOK_URL: http://localhost:8080/api/v1/demo/webhook-sink
+      # Rate limits (override for load tests, e.g. APP_RATELIMIT_AUTHCAPACITY=1000 APP_RATELIMIT_CAPACITY=100000)
+      APP_RATELIMIT_CAPACITY: ${APP_RATELIMIT_CAPACITY:-120}
+      APP_RATELIMIT_AUTHCAPACITY: ${APP_RATELIMIT_AUTHCAPACITY:-20}
     depends_on:
       postgres:
         condition: service_healthy

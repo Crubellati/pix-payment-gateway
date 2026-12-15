@@ -425,6 +425,23 @@
     if (state.eventsource) { state.eventsource.close(); state.eventsource = null; }
     if (state.refreshTimer) { clearInterval(state.refreshTimer); state.refreshTimer = null; }
     if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
+    // Reset all session-scoped UI state so a different login never sees data from the previous merchant
+    state.charges = []; state.subscriptions = []; state.newCharge = null; state.lastChargeRequest = null; state.lastSecret = null;
+    $('#newChargeBox').classList.add('hidden');
+    $('#secretBox').classList.add('hidden');
+    $('#newChargeQr').classList.add('hidden');
+    $('#newChargeQr').removeAttribute('src');
+    $('#newChargePayload').textContent = '';
+    $('#secretValue').textContent = '';
+    $('#chargesBody').innerHTML = '<tr><td colspan="4" class="empty">Carregando…</td></tr>';
+    $('#deliveriesBody').innerHTML = '<tr><td colspan="5" class="empty">Carregando…</td></tr>';
+    $('#ledgerBody').innerHTML = '<tr><td colspan="4" class="empty">Carregando…</td></tr>';
+    $('#subsBody').innerHTML = '<tr><td colspan="4" class="empty">Carregando…</td></tr>';
+    $('#eventLog').innerHTML = '<div class="empty">Aguardando eventos de pagamento…</div>';
+    $('#deliveryStats').textContent = '';
+    $('#btnReplayDead').classList.add('hidden');
+    $('#reconPill').textContent = 'conciliação contábil…';
+    $('#reconPill').className = 'pill';
     $('#appView').classList.add('hidden');
     $('#loginView').classList.remove('hidden');
     $('#btnLogout').classList.add('hidden');
@@ -653,16 +670,21 @@
   async function loadQrCode(txid) {
     const img = $('#newChargeQr');
     if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
+    img.classList.add('hidden');
+    img.removeAttribute('src');
     try {
       const response = await fetch('/api/v1/charges/' + encodeURIComponent(txid) + '/qrcode?size=320', {
         headers: { Authorization: 'Bearer ' + state.token }
       });
-      if (!response.ok) { img.classList.add('hidden'); return; }
+      // Ignore stale responses if another charge was created while this request was in flight
+      if (!state.newCharge || state.newCharge.txid !== txid || !state.token) return;
+      if (!response.ok) return;
       const blob = await response.blob();
+      if (!state.newCharge || state.newCharge.txid !== txid || !state.token) return;
       state.qrUrl = URL.createObjectURL(blob);
       img.src = state.qrUrl;
       img.classList.remove('hidden');
-    } catch { img.classList.add('hidden'); }
+    } catch { /* keep QR hidden on failure */ }
   }
   async function replayDelivery(id) {
     try {

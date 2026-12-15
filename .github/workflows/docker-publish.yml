@@ -48,3 +48,22 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke test the built image
+        run: |
+          IMAGE_ID=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
+          echo "Running smoke test on $IMAGE_ID"
+          docker run -d --name pixgw-smoke -p 18080:8080 "$IMAGE_ID"
+          for i in $(seq 1 45); do
+            if curl -fsS http://localhost:18080/actuator/health | grep -q '"status":"UP"'; then
+              curl -fsS http://localhost:18080/ | grep -q "Pix Payment Gateway"
+              echo "Container is healthy and serving the dashboard"
+              docker rm -f pixgw-smoke
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Container did not become healthy in time"
+          docker logs pixgw-smoke
+          docker rm -f pixgw-smoke
+          exit 1

@@ -23,7 +23,8 @@ COPY --from=build /workspace/target/pix-payment-gateway-1.0.0.jar app.jar
 USER app
 EXPOSE 8080
 
-ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -XX:+UseZGC -Duser.timezone=UTC"
+# Default G1 GC: portable across the Alpine (musl) Temurin runtime image; override JAVA_OPTS if desired
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -Duser.timezone=UTC"
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=5 \
   CMD curl -fsS http://localhost:8080/actuator/health || exit 1

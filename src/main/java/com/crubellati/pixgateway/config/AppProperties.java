@@ -44,12 +44,15 @@ public class AppProperties {
         private boolean enabled = true;
         private long intervalMs = 3_600_000L;
         private Duration processedOutboxRetention = Duration.ofDays(7);
+        private Duration processedPspEventsRetention = Duration.ofDays(7);
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
         public long getIntervalMs() { return intervalMs; }
         public void setIntervalMs(long intervalMs) { this.intervalMs = intervalMs; }
         public Duration getProcessedOutboxRetention() { return processedOutboxRetention; }
         public void setProcessedOutboxRetention(Duration processedOutboxRetention) { this.processedOutboxRetention = processedOutboxRetention; }
+        public Duration getProcessedPspEventsRetention() { return processedPspEventsRetention; }
+        public void setProcessedPspEventsRetention(Duration processedPspEventsRetention) { this.processedPspEventsRetention = processedPspEventsRetention; }
     }
 
     public static class Messaging {

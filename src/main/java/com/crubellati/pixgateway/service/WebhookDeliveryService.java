@@ -30,6 +30,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * Delivers signed webhooks to merchant endpoints:
  *  - claim step is transactional and protected by @Version (a delivery is processed once per attempt)
+ *  - the subscription secret is decrypted after the claim; decryption problems are handled as delivery
+ *    failures (backoff -> DLQ) instead of aborting the transaction and looping forever
  *  - HTTP call is wrapped by a per-URL Resilience4j CircuitBreaker
  *  - failures are rescheduled with exponential backoff by WebhookRetryScheduler
  *  - after maxAttempts the delivery becomes DEAD_LETTER and a copy is published to the DLQ queue
@@ -78,9 +80,9 @@ public class WebhookDeliveryService {
     public void attemptDelivery(UUID deliveryId) {
         Instant now = clock.instant();
         log.debug("Attempting webhook delivery {}", deliveryId);
-        DeliveryClaim claim;
+        ClaimOutcome outcome;
         try {
-            claim = transactionTemplate.execute(status -> claim(deliveryId, now));
+            outcome = transactionTemplate.execute(status -> claim(deliveryId, now));
         } catch (RuntimeException ex) {
             if (OptimisticRetry.isOptimisticFailure(ex)) {
                 log.debug("Delivery {} was claimed concurrently by another worker", deliveryId);
@@ -88,55 +90,80 @@ public class WebhookDeliveryService {
             }
             throw ex;
         }
-        if (claim == null) {
-            log.debug("Delivery {} not claimed (not found, not due, already finished or inactive subscription)", deliveryId);
+        if (outcome == null) {
+            return;
+        }
+        if (outcome.claim() == null) {
+            if (outcome.deadLetterNotice() != null) {
+                publishDeadLetter(outcome.deadLetterNotice());
+            } else {
+                log.debug("Delivery {} not claimed (not found, not due or already finished)", deliveryId);
+            }
             return;
         }
 
-        String timestamp = String.valueOf(clock.instant().getEpochSecond());
-        String signature = HmacUtils.hmacSha256Hex(claim.secret(), timestamp + "." + claim.payload());
-        Map<String, String> headers = new LinkedHashMap<>();
-        headers.put("Content-Type", "application/json");
-        headers.put("User-Agent", "PixGateway-Webhooks/1.0");
-        headers.put("X-Pix-Event", claim.eventType());
-        headers.put("X-Pix-Event-Id", claim.eventId().toString());
-        headers.put("X-Pix-Delivery", claim.deliveryId().toString());
-        headers.put("X-Pix-Timestamp", timestamp);
-        headers.put("X-Pix-Signature", "sha256=" + signature);
+        DeliveryClaim claim = outcome.claim();
+        WebhookHttpResult result;
+        String secret = null;
+        try {
+            secret = secretCipher.decrypt(claim.encryptedSecret());
+        } catch (RuntimeException ex) {
+            log.error("Unable to decrypt secret for subscription {} (delivery {}): {}",
+                    claim.subscriptionId(), claim.deliveryId(), ex.getMessage());
+        }
 
-        WebhookHttpResult result = callWithCircuitBreaker(claim, headers);
+        if (secret == null) {
+            result = new WebhookHttpResult(0, "Unable to decrypt subscription secret");
+        } else {
+            String timestamp = String.valueOf(clock.instant().getEpochSecond());
+            String signature = HmacUtils.hmacSha256Hex(secret, timestamp + "." + claim.payload());
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("Content-Type", "application/json");
+            headers.put("User-Agent", "PixGateway-Webhooks/1.0");
+            headers.put("X-Pix-Event", claim.eventType());
+            headers.put("X-Pix-Event-Id", claim.eventId().toString());
+            headers.put("X-Pix-Delivery", claim.deliveryId().toString());
+            headers.put("X-Pix-Timestamp", timestamp);
+            headers.put("X-Pix-Signature", "sha256=" + signature);
+            result = callWithCircuitBreaker(claim, headers);
+        }
 
-        DeadLetterNotice deadLetter = transactionTemplate.execute(status -> recordResult(claim, result));
+        WebhookHttpResult finalResult = result;
+        DeadLetterNotice deadLetter = transactionTemplate.execute(status -> recordResult(claim, finalResult));
         if (deadLetter != null) {
             publishDeadLetter(deadLetter);
         }
     }
 
-    private DeliveryClaim claim(UUID deliveryId, Instant now) {
+    private ClaimOutcome claim(UUID deliveryId, Instant now) {
         WebhookDelivery delivery = deliveryRepository.findById(deliveryId).orElse(null);
         if (delivery == null) {
-            return null;
+            return ClaimOutcome.skipped();
         }
         if (delivery.getStatus() == DeliveryStatus.DELIVERED || delivery.getStatus() == DeliveryStatus.DEAD_LETTER) {
-            return null;
+            return ClaimOutcome.skipped();
         }
         // nextAttemptAt in the future means: scheduled retry not due yet, or claimed by another worker (visibility timeout)
         if (delivery.getNextAttemptAt().isAfter(now)) {
             log.debug("Delivery {} skipped: nextAttemptAt {} is after now {}", deliveryId, delivery.getNextAttemptAt(), now);
-            return null;
+            return ClaimOutcome.skipped();
         }
         WebhookSubscription subscription = subscriptionRepository.findById(delivery.getSubscriptionId()).orElse(null);
         if (subscription == null || !subscription.isActive()) {
             delivery.markDeadLetter(0, "Subscription missing or inactive", now);
             deliveryRepository.save(delivery);
             log.warn("Delivery {} dead-lettered: subscription missing or inactive", delivery.getId());
-            return null;
+            DeadLetterNotice notice = new DeadLetterNotice(delivery.getId(), delivery.getMerchantId(),
+                    delivery.getSubscriptionId(), delivery.getEventId(), delivery.getEventType(),
+                    delivery.getAttempts(), delivery.getLastStatusCode(), delivery.getLastError(), now);
+            return ClaimOutcome.deadLettered(notice);
         }
         delivery.claim(now, now.plus(properties.getWebhooks().getVisibilityTimeout()));
         deliveryRepository.saveAndFlush(delivery);
-        return new DeliveryClaim(delivery.getId(), subscription.getUrl(), secretCipher.decrypt(subscription.getSecret()),
-                delivery.getEventType(), delivery.getEventId(), delivery.getPayload(),
+        DeliveryClaim claim = new DeliveryClaim(delivery.getId(), subscription.getId(), subscription.getUrl(),
+                subscription.getSecret(), delivery.getEventType(), delivery.getEventId(), delivery.getPayload(),
                 delivery.getAttempts(), delivery.getMaxAttempts());
+        return ClaimOutcome.claimed(claim);
     }
 
     private WebhookHttpResult callWithCircuitBreaker(DeliveryClaim claim, Map<String, String> headers) {
@@ -223,8 +250,22 @@ public class WebhookDeliveryService {
         return "Subscriber returned HTTP " + result.statusCode();
     }
 
-    private record DeliveryClaim(UUID deliveryId, String url, String secret, String eventType,
-                                 UUID eventId, String payload, int attempt, int maxAttempts) {
+    private record DeliveryClaim(UUID deliveryId, UUID subscriptionId, String url, String encryptedSecret,
+                                 String eventType, UUID eventId, String payload, int attempt, int maxAttempts) {
+    }
+
+    private record ClaimOutcome(DeliveryClaim claim, DeadLetterNotice deadLetterNotice) {
+        static ClaimOutcome claimed(DeliveryClaim claim) {
+            return new ClaimOutcome(claim, null);
+        }
+
+        static ClaimOutcome deadLettered(DeadLetterNotice notice) {
+            return new ClaimOutcome(null, notice);
+        }
+
+        static ClaimOutcome skipped() {
+            return new ClaimOutcome(null, null);
+        }
     }
 
     private record DeadLetterNotice(UUID deliveryId, UUID merchantId, UUID subscriptionId, UUID eventId,

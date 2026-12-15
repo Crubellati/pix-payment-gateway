@@ -41,7 +41,7 @@ public class AuthenticatedMerchant {
                 .claim("role", merchant.getRole().name())
                 .issuedAt(Date.from(now))
                 .expiration(Date.from(expiresAt))
-                .signWith(key)
+                .signWith(key, Jwts.SIG.HS256)
                 .compact();
         return new GeneratedToken(token, expiration.toSeconds(), expiresAt);
     }

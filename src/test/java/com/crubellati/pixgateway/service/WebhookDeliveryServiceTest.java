@@ -233,4 +233,54 @@ class WebhookDeliveryServiceTest {
         verify(httpClient, times(2)).post(anyString(), anyMap(), anyString());
         verify(messageBus).publish(eq(QueueNames.WEBHOOK_DLQ), anyString());
     }
+
+    @Test
+    void corruptSecretIsTreatedAsDeliveryFailureWithBackoffInsteadOfLoopingForever() {
+        WebhookSubscription subscription = WebhookSubscription.create(merchantId, "https://merchant.test/bad-secret",
+                "enc:v1:not-valid-base64!!!", "*", clock.instant());
+        subscriptions.put(subscription.getId(), subscription);
+        WebhookDelivery delivery = WebhookDelivery.create(subscription.getId(), merchantId, UUID.randomUUID(),
+                "charge.paid", "{\"id\":\"evt_bad\",\"type\":\"charge.paid\"}", 3, clock.instant());
+        deliveries.put(delivery.getId(), delivery);
+
+        service.attemptDelivery(delivery.getId());
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
+        assertThat(delivery.getAttempts()).isEqualTo(1);
+        assertThat(delivery.getLastError()).contains("Unable to decrypt subscription secret");
+        assertThat(delivery.getNextAttemptAt()).isEqualTo(clock.instant().plusSeconds(5));
+        verify(httpClient, never()).post(anyString(), anyMap(), anyString());
+
+        clock.advance(Duration.ofSeconds(5));
+        service.attemptDelivery(delivery.getId());
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
+        assertThat(delivery.getAttempts()).isEqualTo(2);
+
+        clock.advance(Duration.ofSeconds(10));
+        service.attemptDelivery(delivery.getId());
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.DEAD_LETTER);
+        assertThat(delivery.getAttempts()).isEqualTo(3);
+        verify(httpClient, never()).post(anyString(), anyMap(), anyString());
+        verify(messageBus).publish(eq(QueueNames.WEBHOOK_DLQ), anyString());
+    }
+
+    @Test
+    void inactiveSubscriptionMovesDeliveryToDeadLetterAndPublishesDlqNotice() throws Exception {
+        WebhookDelivery delivery = newDelivery("https://merchant.test/inactive", 3);
+        subscriptions.get(delivery.getSubscriptionId()).deactivate();
+
+        service.attemptDelivery(delivery.getId());
+
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.DEAD_LETTER);
+        assertThat(delivery.getAttempts()).isZero();
+        assertThat(delivery.getLastError()).contains("Subscription missing or inactive");
+        verify(httpClient, never()).post(anyString(), anyMap(), anyString());
+
+        ArgumentCaptor<String> dlqCaptor = ArgumentCaptor.forClass(String.class);
+        verify(messageBus).publish(eq(QueueNames.WEBHOOK_DLQ), dlqCaptor.capture());
+        JsonNode notice = objectMapper.readTree(dlqCaptor.getValue());
+        assertThat(notice.get("deliveryId").asText()).isEqualTo(delivery.getId().toString());
+        assertThat(notice.get("eventType").asText()).isEqualTo("charge.paid");
+        assertThat(notice.get("lastError").asText()).contains("Subscription missing or inactive");
+        verify(messageBus, never()).publish(eq(QueueNames.WEBHOOK_DELIVERIES), anyString());
+    }
 }

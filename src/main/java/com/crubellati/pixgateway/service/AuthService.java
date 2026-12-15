@@ -12,6 +12,7 @@ import com.crubellati.pixgateway.web.dto.LoginRequest;
 import com.crubellati.pixgateway.web.dto.LoginResponse;
 import com.crubellati.pixgateway.web.dto.MerchantResponse;
 import com.crubellati.pixgateway.web.dto.RegisterRequest;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -51,13 +52,19 @@ public class AuthService {
         String pixKey = (request.pixKey() == null || request.pixKey().isBlank()) ? email : request.pixKey().trim();
         Merchant merchant = Merchant.create(
                 request.name().trim(), email, passwordEncoder.encode(request.password()), Role.MERCHANT, pixKey, now);
-        merchantRepository.save(merchant);
+        try {
+            // Flush now so a concurrent registration with the same e-mail is mapped to 409 instead of a 500 at commit time
+            merchantRepository.saveAndFlush(merchant);
+        } catch (DataIntegrityViolationException duplicate) {
+            throw ApiException.conflict("EMAIL_ALREADY_REGISTERED", "E-mail is already registered");
+        }
         walletRepository.save(Wallet.create(merchant.getId(), 0L, now));
         return MerchantResponse.from(merchant);
     }
 
     public LoginResponse login(LoginRequest request) {
-        Merchant merchant = merchantRepository.findByEmailIgnoreCase(request.email().trim())
+        String email = request.email().trim().toLowerCase(Locale.ROOT);
+        Merchant merchant = merchantRepository.findByEmailIgnoreCase(email)
                 .orElseThrow(() -> ApiException.unauthorized("INVALID_CREDENTIALS", "Invalid e-mail or password"));
         if (!passwordEncoder.matches(request.password(), merchant.getPasswordHash())) {
             throw ApiException.unauthorized("INVALID_CREDENTIALS", "Invalid e-mail or password");

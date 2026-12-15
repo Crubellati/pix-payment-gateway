@@ -48,8 +48,10 @@ public class PspWebhookService {
         } catch (NumberFormatException e) {
             throw ApiException.unauthorized("INVALID_SIGNATURE", "Invalid X-PSP-Timestamp header");
         }
-        long toleranceSeconds = properties.getPsp().getTimestampTolerance().toSeconds();
-        if (Math.abs(clock.instant().getEpochSecond() - timestamp) > toleranceSeconds) {
+        long toleranceSeconds = Math.max(0, properties.getPsp().getTimestampTolerance().toSeconds());
+        long nowEpochSeconds = clock.instant().getEpochSecond();
+        // Range comparison avoids overflow in (now - timestamp) / Math.abs for extreme timestamp values
+        if (timestamp < nowEpochSeconds - toleranceSeconds || timestamp > nowEpochSeconds + toleranceSeconds) {
             throw ApiException.unauthorized("STALE_WEBHOOK", "Webhook timestamp is outside the allowed tolerance");
         }
         String signedPayload = timestampValue + "." + rawBody;

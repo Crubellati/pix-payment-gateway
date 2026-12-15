@@ -71,6 +71,11 @@ export function setup() {
   if (tokens.length === 0) {
     throw new Error('Could not create any load-test merchant');
   }
+  if (tokens.length < MERCHANT_POOL_SIZE) {
+    console.warn(`Only ${tokens.length}/${MERCHANT_POOL_SIZE} load-test merchants were created (auth rate limit?). ` +
+      'For load tests, run the gateway with relaxed limits: ' +
+      'APP_RATELIMIT_AUTHCAPACITY=1000 APP_RATELIMIT_CAPACITY=100000');
+  }
   return { tokens };
 }
 

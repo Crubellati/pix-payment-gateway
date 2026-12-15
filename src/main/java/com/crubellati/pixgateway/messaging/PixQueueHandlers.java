@@ -11,6 +11,8 @@ import java.util.UUID;
 
 /**
  * Queue entry points shared by the local in-process bus and RabbitMQ listeners.
+ * Exceptions are intentionally propagated: with RabbitMQ, the listener retry policy retries and then
+ * routes exhausted messages to the dead-letter queue (webhook.dlq). The local bus logs the failure.
  */
 @Component
 public class PixQueueHandlers {
@@ -30,27 +32,15 @@ public class PixQueueHandlers {
     }
 
     public void handlePspWebhook(String payload) {
-        try {
-            pspWebhookProcessor.process(payload);
-        } catch (Exception e) {
-            log.error("Failed to process PSP webhook message: {}", e.getMessage(), e);
-        }
+        pspWebhookProcessor.process(payload);
     }
 
     public void handleWebhookFanout(String payload) {
-        try {
-            webhookFanoutService.fanout(UUID.fromString(payload));
-        } catch (Exception e) {
-            log.error("Failed to fan out outbox event {}: {}", payload, e.getMessage(), e);
-        }
+        webhookFanoutService.fanout(UUID.fromString(payload));
     }
 
     public void handleWebhookDelivery(String payload) {
-        try {
-            webhookDeliveryService.attemptDelivery(UUID.fromString(payload));
-        } catch (Exception e) {
-            log.error("Failed to attempt webhook delivery {}: {}", payload, e.getMessage(), e);
-        }
+        webhookDeliveryService.attemptDelivery(UUID.fromString(payload));
     }
 
     public void handleDeadLetter(String payload) {

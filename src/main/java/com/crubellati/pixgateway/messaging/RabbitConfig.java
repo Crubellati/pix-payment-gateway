@@ -22,19 +22,33 @@ public class RabbitConfig {
         return ExchangeBuilder.directExchange(EXCHANGE).durable(true).build();
     }
 
+    /*
+     * Consumer queues are declared with a dead-letter exchange (pix.events) + routing key "webhook.dlq":
+     * messages that exhaust the listener retry policy (spring.rabbitmq.listener.simple.retry.*) and are
+     * rejected are automatically routed to the webhook.dlq queue instead of being silently discarded.
+     */
     @Bean
     public Queue pspWebhooksQueue() {
-        return QueueBuilder.durable(QueueNames.PSP_WEBHOOKS).build();
+        return QueueBuilder.durable(QueueNames.PSP_WEBHOOKS)
+                .deadLetterExchange(EXCHANGE)
+                .deadLetterRoutingKey(QueueNames.WEBHOOK_DLQ)
+                .build();
     }
 
     @Bean
     public Queue webhookFanoutQueue() {
-        return QueueBuilder.durable(QueueNames.WEBHOOK_FANOUT).build();
+        return QueueBuilder.durable(QueueNames.WEBHOOK_FANOUT)
+                .deadLetterExchange(EXCHANGE)
+                .deadLetterRoutingKey(QueueNames.WEBHOOK_DLQ)
+                .build();
     }
 
     @Bean
     public Queue webhookDeliveriesQueue() {
-        return QueueBuilder.durable(QueueNames.WEBHOOK_DELIVERIES).build();
+        return QueueBuilder.durable(QueueNames.WEBHOOK_DELIVERIES)
+                .deadLetterExchange(EXCHANGE)
+                .deadLetterRoutingKey(QueueNames.WEBHOOK_DLQ)
+                .build();
     }
 
     @Bean

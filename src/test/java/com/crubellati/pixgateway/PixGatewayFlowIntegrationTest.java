@@ -3,9 +3,11 @@ package com.crubellati.pixgateway;
 import com.crubellati.pixgateway.common.HmacUtils;
 import com.crubellati.pixgateway.domain.IdempotencyRecord;
 import com.crubellati.pixgateway.domain.OutboxEvent;
+import com.crubellati.pixgateway.domain.PspWebhookEvent;
 import com.crubellati.pixgateway.domain.WebhookSubscription;
 import com.crubellati.pixgateway.repository.IdempotencyRecordRepository;
 import com.crubellati.pixgateway.repository.OutboxEventRepository;
+import com.crubellati.pixgateway.repository.PspWebhookEventRepository;
 import com.crubellati.pixgateway.repository.WebhookSubscriptionRepository;
 import com.crubellati.pixgateway.security.SecretCipher;
 import com.crubellati.pixgateway.service.ChargeService;
@@ -80,6 +82,9 @@ class PixGatewayFlowIntegrationTest {
 
     @Autowired
     private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private PspWebhookEventRepository pspWebhookEventRepository;
 
     @Autowired
     private WebhookSubscriptionRepository webhookSubscriptionRepository;
@@ -296,6 +301,12 @@ class PixGatewayFlowIntegrationTest {
         ResponseEntity<String> stale = sendPspWebhook(raw, pspSecret, now - 3600);
         assertThat(stale.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(client.json(stale).get("code").asText()).isEqualTo("STALE_WEBHOOK");
+
+        // Crafted timestamp that overflows a naive Math.abs(now - timestamp) freshness check must still be rejected
+        long overflowTimestamp = Long.MIN_VALUE + Instant.now().getEpochSecond();
+        ResponseEntity<String> overflow = sendPspWebhook(raw, pspSecret, overflowTimestamp);
+        assertThat(overflow.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(client.json(overflow).get("code").asText()).isEqualTo("STALE_WEBHOOK");
 
         ResponseEntity<String> missingHeaders = client.postRawPspWebhook("/api/v1/psp/webhooks", raw, null, null);
         assertThat(missingHeaders.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
@@ -618,7 +629,7 @@ class PixGatewayFlowIntegrationTest {
     }
 
     @Test
-    void retentionCleanupRemovesExpiredKeysAndOldProcessedOutboxEvents() {
+    void retentionCleanupRemovesExpiredKeysAndOldProcessedOutboxAndPspEvents() {
         UUID merchantId = UUID.randomUUID();
         Instant now = Instant.now();
         idempotencyRecordRepository.save(IdempotencyRecord.create(merchantId, "expired-key-" + merchantId, "hash", 201, "{}",
@@ -633,16 +644,25 @@ class PixGatewayFlowIntegrationTest {
         OutboxEvent pendingOld = OutboxEvent.create(merchantId, "tx-pending", "charge.paid", "{}", now.minus(Duration.ofDays(10)));
         outboxEventRepository.saveAll(List.of(oldProcessed, recentProcessed, pendingOld));
 
+        String oldPspEventId = "old-psp-" + merchantId;
+        String recentPspEventId = "recent-psp-" + merchantId;
+        pspWebhookEventRepository.save(PspWebhookEvent.create(oldPspEventId, "pix.payment.confirmed", "tx-old", now.minus(Duration.ofDays(10))));
+        pspWebhookEventRepository.save(PspWebhookEvent.create(recentPspEventId, "pix.payment.confirmed", "tx-recent", now.minus(Duration.ofHours(1))));
+
         RetentionScheduler.CleanupResult result = retentionScheduler.runCleanup();
 
         assertThat(result.expiredIdempotencyKeys()).isGreaterThanOrEqualTo(1);
         assertThat(result.processedOutboxEvents()).isGreaterThanOrEqualTo(1);
+        assertThat(result.processedPspWebhookEvents()).isGreaterThanOrEqualTo(1);
         assertThat(idempotencyRecordRepository.findByMerchantIdAndIdempotencyKey(merchantId, "expired-key-" + merchantId)).isEmpty();
         assertThat(idempotencyRecordRepository.findByMerchantIdAndIdempotencyKey(merchantId, "active-key-" + merchantId)).isPresent();
         assertThat(outboxEventRepository.findById(oldProcessed.getId())).isEmpty();
         assertThat(outboxEventRepository.findById(recentProcessed.getId())).isPresent();
         assertThat(outboxEventRepository.findById(pendingOld.getId())).isPresent();
+        assertThat(pspWebhookEventRepository.existsById(oldPspEventId)).isFalse();
+        assertThat(pspWebhookEventRepository.existsById(recentPspEventId)).isTrue();
         outboxEventRepository.deleteById(pendingOld.getId());
+        pspWebhookEventRepository.deleteById(recentPspEventId);
     }
 
     @Test
@@ -847,5 +867,80 @@ class PixGatewayFlowIntegrationTest {
             assertThat(again.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
             assertThat(client.json(again).get("replayed").asInt()).isZero();
         }
+    }
+
+    @Test
+    void registerValidatesPixKeyAndRejectsDuplicateEmail() {
+        String nonAsciiEmail = "nonascii-" + UUID.randomUUID().toString().substring(0, 8) + "@test.dev";
+        ResponseEntity<String> invalidPixKey = client.postJson("/api/v1/auth/register", null, null,
+                "{\"name\":\"Loja\",\"email\":\"" + nonAsciiEmail + "\",\"password\":\"password123\",\"pixKey\":\"chaveção@test.dev\"}");
+        assertThat(invalidPixKey.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(client.json(invalidPixKey).get("code").asText()).isEqualTo("VALIDATION_ERROR");
+
+        String email = "dup-" + UUID.randomUUID().toString().substring(0, 8) + "@test.dev";
+        String body = "{\"name\":\"Loja\",\"email\":\"" + email + "\",\"password\":\"password123\",\"pixKey\":\"" + email + "\"}";
+        assertThat(client.postJson("/api/v1/auth/register", null, null, body).getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        ResponseEntity<String> duplicate = client.postJson("/api/v1/auth/register", null, null, body);
+        assertThat(duplicate.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(client.json(duplicate).get("code").asText()).isEqualTo("EMAIL_ALREADY_REGISTERED");
+    }
+
+    @Test
+    void concurrentPartialRefundsCannotExceedTheChargeAmount() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("partial-race");
+        String txid = createCharge(auth, 10000L, "Partial race");
+        assertThat(sendPspPaymentConfirmed(UUID.randomUUID().toString(), txid, 10000L).getStatusCode())
+                .isEqualTo(HttpStatus.ACCEPTED);
+        Awaitility.await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(walletBalance(auth)).isEqualTo(10000L));
+
+        int threads = 2;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<ResponseEntity<String>> responses = Collections.synchronizedList(new ArrayList<>());
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < threads; i++) {
+                String key = "refund-race-" + i + "-" + UUID.randomUUID();
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    responses.add(client.postJson("/api/v1/charges/" + txid + "/refund", auth.token(), key,
+                            "{\"amountCents\":6000}"));
+                }));
+            }
+            ready.await();
+            start.countDown();
+            for (Future<?> future : futures) {
+                future.get();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(responses).hasSize(2);
+        long ok = responses.stream().filter(r -> r.getStatusCode() == HttpStatus.OK).count();
+        long rejected = responses.stream().filter(r -> r.getStatusCode() == HttpStatus.UNPROCESSABLE_ENTITY).count();
+        assertThat(ok).as("only one 6000 partial refund can succeed on a 10000 charge").isEqualTo(1);
+        assertThat(rejected).isEqualTo(1);
+        for (ResponseEntity<String> response : responses) {
+            if (response.getStatusCode() == HttpStatus.UNPROCESSABLE_ENTITY) {
+                assertThat(client.json(response).get("code").asText()).isEqualTo("REFUND_EXCEEDS_REMAINING");
+            }
+        }
+
+        JsonNode charge = getCharge(auth, txid);
+        assertThat(charge.get("status").asText()).isEqualTo("PARTIALLY_REFUNDED");
+        assertThat(charge.get("refundedAmountCents").asLong()).isEqualTo(6000L);
+        assertThat(walletBalance(auth)).isEqualTo(4000L);
+        JsonNode reconciliation = client.json(client.get("/api/v1/wallet/reconciliation", auth.token()));
+        assertThat(reconciliation.get("consistent").asBoolean()).isTrue();
+        assertThat(reconciliation.get("ledgerBalanceCents").asLong()).isEqualTo(4000L);
     }
 }
