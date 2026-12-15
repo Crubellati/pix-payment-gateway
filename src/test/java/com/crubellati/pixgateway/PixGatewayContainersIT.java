@@ -8,7 +8,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInstance;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -37,7 +36,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("docker")
 @Testcontainers(disabledWithoutDocker = true)
-@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class PixGatewayContainersIT {
 
     @Container
@@ -82,13 +80,19 @@ class PixGatewayContainersIT {
     @Autowired
     private ObjectMapper objectMapper;
 
+    private static ConfigurableApplicationContext applicationContext;
+
     @Autowired
-    private ConfigurableApplicationContext applicationContext;
+    void captureApplicationContext(ConfigurableApplicationContext context) {
+        applicationContext = context;
+    }
 
     /** Close the Spring context while containers are still running for a clean, fast shutdown. */
     @AfterAll
-    void closeApplicationContext() {
-        applicationContext.close();
+    static void closeApplicationContext() {
+        if (applicationContext != null) {
+            applicationContext.close();
+        }
     }
 
     @Test
