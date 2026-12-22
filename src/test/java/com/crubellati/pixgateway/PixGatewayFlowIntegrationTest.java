@@ -961,6 +961,7 @@ class PixGatewayFlowIntegrationTest {
         assertThat(createdJson.get("keyPrefix").asText()).isEqualTo(rawApiKey.substring(0, 12));
         assertThat(createdJson.get("name").asText()).isEqualTo("CI pipeline");
         assertThat(createdJson.get("active").asBoolean()).isTrue();
+        assertThat(createdJson.get("scopes")).extracting(JsonNode::asText).containsExactly("*");
         String apiKeyId = createdJson.get("id").asText();
 
         // Listing never exposes the raw key
@@ -995,6 +996,103 @@ class PixGatewayFlowIntegrationTest {
         assertThat(client.json(revoked).get("active").asBoolean()).isFalse();
         assertThat(client.json(revoked).has("apiKey")).isFalse();
         assertThat(client.getWithApiKey("/api/v1/wallet", rawApiKey).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void actuatorMetricsAreRestrictedToAdmins() {
+        ApiTestClient.AuthSession merchant = client.registerAndLogin("metrics-merchant");
+
+        assertThat(client.get("/actuator/metrics", null).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(client.get("/actuator/metrics", merchant.token()).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+
+        ResponseEntity<String> adminLogin = client.postJson("/api/v1/auth/login", null, null,
+                "{\"email\":\"admin@pixgateway.dev\",\"password\":\"admin1234\"}");
+        assertThat(adminLogin.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String adminToken = client.json(adminLogin).get("accessToken").asText();
+        ResponseEntity<String> metrics = client.get("/actuator/metrics", adminToken);
+        assertThat(metrics.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(metrics.getBody()).contains("jvm.memory.used");
+
+        // Public health check keeps working anonymously
+        ResponseEntity<String> health = client.get("/actuator/health", null);
+        assertThat(health.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.json(health).get("status").asText()).isEqualTo("UP");
+    }
+
+    @Test
+    void scopedApiKeysEnforceLeastPrivilegeAndCanExpire() throws Exception {
+        ApiTestClient.AuthSession auth = client.registerAndLogin("api-key-scopes");
+
+        ResponseEntity<String> created = client.postJson("/api/v1/api-keys", auth.token(), null,
+                "{\"name\":\"readonly\",\"scopes\":[\"wallet:read\",\"charges:read\"],\"expiresInDays\":30}");
+        assertThat(created.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        JsonNode createdJson = client.json(created);
+        String rawKey = createdJson.get("apiKey").asText();
+        String keyId = createdJson.get("id").asText();
+        assertThat(createdJson.get("scopes")).extracting(JsonNode::asText)
+                .containsExactly("charges:read", "wallet:read");
+        assertThat(createdJson.get("expiresAt").isNull()).isFalse();
+        assertThat(createdJson.get("lastUsedAt").isNull()).isTrue();
+
+        // Endpoints covered by the granted scopes succeed
+        assertThat(client.getWithApiKey("/api/v1/wallet", rawKey).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.getWithApiKey("/api/v1/wallet/ledger", rawKey).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.getWithApiKey("/api/v1/charges?size=5", rawKey).getStatusCode()).isEqualTo(HttpStatus.OK);
+        ResponseEntity<String> me = client.getWithApiKey("/api/v1/auth/me", rawKey);
+        assertThat(me.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(client.json(me).get("email").asText()).isEqualTo(auth.email());
+
+        // Write endpoints and resources outside the granted scopes are denied with 403 INSUFFICIENT_SCOPE
+        ResponseEntity<String> deniedCharge = client.postJsonWithApiKey("/api/v1/charges", rawKey,
+                "scoped-charge-" + UUID.randomUUID(), "{\"amountCents\":100,\"description\":\"denied\"}");
+        assertThat(deniedCharge.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        JsonNode deniedChargeJson = client.json(deniedCharge);
+        assertThat(deniedChargeJson.get("code").asText()).isEqualTo("INSUFFICIENT_SCOPE");
+        assertThat(deniedChargeJson.get("details").get("requiredScope").asText()).isEqualTo("charges:write");
+        assertThat(deniedChargeJson.get("details").get("grantedScopes")).extracting(JsonNode::asText)
+                .containsExactly("charges:read", "wallet:read");
+
+        ResponseEntity<String> deniedPayout = client.postJsonWithApiKey("/api/v1/wallet/payouts", rawKey,
+                "scoped-payout-" + UUID.randomUUID(), "{\"amountCents\":100}");
+        assertThat(deniedPayout.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(client.json(deniedPayout).get("details").get("requiredScope").asText()).isEqualTo("wallet:write");
+
+        ResponseEntity<String> deniedKeys = client.getWithApiKey("/api/v1/api-keys", rawKey);
+        assertThat(deniedKeys.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(client.json(deniedKeys).get("details").get("requiredScope").asText()).isEqualTo("api-keys:manage");
+
+        ResponseEntity<String> deniedWebhooks = client.getWithApiKey("/api/v1/webhooks/subscriptions", rawKey);
+        assertThat(deniedWebhooks.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(client.json(deniedWebhooks).get("details").get("requiredScope").asText()).isEqualTo("webhooks:read");
+
+        // The denied request had no side effect
+        assertThat(client.json(client.get("/api/v1/charges?size=5", auth.token())).get("totalElements").asLong()).isZero();
+
+        // lastUsedAt is recorded after use and listing still hides the raw key
+        JsonNode listed = client.json(client.get("/api/v1/api-keys", auth.token()));
+        JsonNode listedKey = null;
+        for (JsonNode node : listed) {
+            if (node.get("id").asText().equals(keyId)) {
+                listedKey = node;
+            }
+        }
+        assertThat(listedKey).isNotNull();
+        assertThat(listedKey.get("lastUsedAt").isNull()).isFalse();
+        assertThat(listedKey.has("apiKey")).isFalse();
+
+        // Unknown scope and out-of-range expiry are rejected at creation
+        ResponseEntity<String> unknownScope = client.postJson("/api/v1/api-keys", auth.token(), null,
+                "{\"name\":\"bad\",\"scopes\":[\"charges:delete\"]}");
+        assertThat(unknownScope.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(client.json(unknownScope).get("code").asText()).isEqualTo("UNKNOWN_API_SCOPE");
+        ResponseEntity<String> badExpiry = client.postJson("/api/v1/api-keys", auth.token(), null,
+                "{\"name\":\"bad-expiry\",\"expiresInDays\":0}");
+        assertThat(badExpiry.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        // An expired key is rejected with 401 even though it is still marked active
+        jdbcTemplate.update("update api_keys set expires_at = ? where id = ?",
+                Timestamp.from(Instant.now().minus(Duration.ofMinutes(5))), UUID.fromString(keyId));
+        assertThat(client.getWithApiKey("/api/v1/wallet", rawKey).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
     }
 
     @Test

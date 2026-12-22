@@ -90,14 +90,19 @@ class PixGatewayContainersIT {
 
         ApiTestClient.AuthSession auth = client.registerAndLogin("containers");
 
-        // API key lifecycle on real PostgreSQL (V3 migration): create, authenticate with X-API-Key, revoke
+        // API key lifecycle on real PostgreSQL (V3 + V4 migrations): create a scoped key, authenticate
+        // with X-API-Key, verify scope enforcement and revoke
         ResponseEntity<String> apiKeyResponse = client.postJson("/api/v1/api-keys", auth.token(), null,
-                "{\"name\":\"containers-it\"}");
+                "{\"name\":\"containers-it\",\"scopes\":[\"wallet:read\"]}");
         assertThat(apiKeyResponse.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         JsonNode apiKeyJson = client.json(apiKeyResponse);
         String rawApiKey = apiKeyJson.get("apiKey").asText();
         assertThat(rawApiKey).startsWith("pixk_");
         assertThat(client.getWithApiKey("/api/v1/wallet", rawApiKey).getStatusCode()).isEqualTo(HttpStatus.OK);
+        ResponseEntity<String> denied = client.postJsonWithApiKey("/api/v1/charges", rawApiKey,
+                "it-denied-" + UUID.randomUUID(), "{\"amountCents\":100}");
+        assertThat(denied.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(client.json(denied).get("code").asText()).isEqualTo("INSUFFICIENT_SCOPE");
         assertThat(client.delete("/api/v1/api-keys/" + apiKeyJson.get("id").asText(), auth.token()).getStatusCode())
                 .isEqualTo(HttpStatus.OK);
         assertThat(client.getWithApiKey("/api/v1/wallet", rawApiKey).getStatusCode())

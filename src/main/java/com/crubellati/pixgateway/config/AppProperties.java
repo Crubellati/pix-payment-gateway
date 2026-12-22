@@ -103,6 +103,7 @@ public class AppProperties {
         private int capacity = 120;
         private Duration window = Duration.ofSeconds(60);
         private int authCapacity = 20;
+        private boolean trustForwardedFor = false;
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
         public int getCapacity() { return capacity; }
@@ -111,6 +112,8 @@ public class AppProperties {
         public void setWindow(Duration window) { this.window = window; }
         public int getAuthCapacity() { return authCapacity; }
         public void setAuthCapacity(int authCapacity) { this.authCapacity = authCapacity; }
+        public boolean isTrustForwardedFor() { return trustForwardedFor; }
+        public void setTrustForwardedFor(boolean trustForwardedFor) { this.trustForwardedFor = trustForwardedFor; }
     }
 
     public static class Outbox {
